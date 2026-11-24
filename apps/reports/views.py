@@ -182,6 +182,11 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         # voulu. `dashboard.view` que les quatre rôles portent, l'endpoint
         # n'acceptant aucune cible autre que le demandeur.
         'my_activity': 'dashboard.view',
+        # « Ma journée » et son document : la même porte, pour la même raison.
+        # La portée se décide dans l'action (`ma_journee.portee_de_la_requete`),
+        # qui refuse au caissier tout paramètre autre que lui-même.
+        'my_day': 'dashboard.view',
+        'my_day_export': 'dashboard.view',
         # Exporter, c'est LIRE : le fichier ne porte rien que l'écran n'affiche
         # déjà, et les mêmes `_scope_*` s'appliquent. Sans cette entrée,
         # `HasPermission` refuse la route à TOUS les rôles, en silence.
@@ -574,22 +579,31 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             ),
             request,
         )
-        completed_sales = sales.filter(status__in=['completed', 'partially_paid'])
+        # ⚠ CRÉDIT COMPRIS, comme « Ma journée » (`ma_journee.py`) : une vente à
+        # crédit est une vente faite ce jour-là, et l'exclure faisait dire à
+        # deux écrans deux chiffres pour la même personne et le même jour.
+        completed_sales = sales.exclude(status__in=['draft', 'cancelled'])
         sales_agg = completed_sales.aggregate(
             count=Count('id'),
             total=primary_sum('total'),
         )
 
         # Ventilation par méthode de paiement
-        payments = self._scope_payments(
+        # L'ENCAISSÉ est celui de la personne qui a REÇU l'argent, à l'heure du
+        # règlement, hors cagnotte et avance : la règle de « Ma journée »,
+        # écrite une fois dans `ma_journee.paiements_encaisses`.
+        from .ma_journee import MOYENS_HORS_ENCAISSE, paiements_encaisses
+
+        wid_voulu, _uid_voulu = self._perimetre_voulu(request)
+        payments = paiements_encaisses(
+            request, get_membership_for_request(request),
             Payment.objects.filter(
                 organization=org,
-                sale__sold_by=target_user,
                 status='completed',
-                created_at__date__gte=start_date,
-                created_at__date__lte=end_date,
-            ),
-            request,
+                paid_at__date__gte=start_date,
+                paid_at__date__lte=end_date,
+            ).exclude(payment_method__method_type__in=MOYENS_HORS_ENCAISSE),
+            entrepot=wid_voulu, auteur=str(target_user.id),
         ).select_related('payment_method', 'sale')
         by_method = {}
         for p in payments:
@@ -826,6 +840,50 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         return Response(self._user_activity_data(
             request, org, membership, start_date, end_date, group_by
         ))
+
+    def _portee_de_la_journee(self, request):
+        """La portée de « Ma journée », posée comme filtre volontaire."""
+        from .ma_journee import poser_la_portee, portee_de_la_requete
+
+        membership = get_membership_for_request(request)
+        if membership is None:
+            raise DRFValidationError(
+                {'detail': "L'en-tête X-Organization-ID est requis."}
+            )
+        portee = portee_de_la_requete(request, membership)
+        poser_la_portee(request, portee)
+        return membership, portee
+
+    @action(detail=False, methods=['get'], url_path='my-day')
+    def my_day(self, request):
+        """« Ma journée » : ce que la journée a produit, dans la portée choisie.
+
+        Toujours AUJOURD'HUI, au jour du marchand : aucun paramètre de période.
+        Params de portée : ``warehouse``, ``all_warehouses``, ``user``,
+        ``all_users`` (voir `ma_journee.py`). Sans paramètre : mes opérations.
+        """
+        from .ma_journee import donnees_de_la_journee
+
+        membership, portee = self._portee_de_la_journee(request)
+        return Response(donnees_de_la_journee(
+            self, request, self.get_organization(), membership, portee,
+        ))
+
+    @action(detail=False, methods=['get'], url_path='my-day-export')
+    def my_day_export(self, request):
+        """Le rapport de la journée, en PDF, classeur ou CSV.
+
+        La même portée et les mêmes chiffres que `my-day` : le document couvre
+        exactement l'écran qui l'a demandé.
+        """
+        from .ma_journee import build_day_spec, donnees_de_la_journee
+
+        fmt = self.get_export_format(request)
+        membership, portee = self._portee_de_la_journee(request)
+        org = self.get_organization()
+        data = donnees_de_la_journee(self, request, org, membership, portee)
+        spec = build_day_spec(self, request, org, data, portee)
+        return self.render_export(spec, 'rapport_de_la_journee', fmt)
 
     @action(detail=False, methods=['get'], url_path='by-warehouse')
     def by_warehouse(self, request):

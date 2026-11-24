@@ -39,6 +39,8 @@ CHEMINS_PUBLIES = {
     'product_profits',
     'by-warehouse',
     'my-activity',
+    'my-day',
+    'my-day-export',
     'product_supplies',
     'profit_margins',
     'receivables',
@@ -72,6 +74,9 @@ CHEMINS_DU_TERMINAL = {
     'my-activity',
     # Le rapport financier ventilé par entrepôt (T6). Tiret voulu également.
     'by-warehouse',
+    # Le rapport de la journée : le terminal calcule sa journée sur place, mais
+    # le document A4 vient du serveur. Tiret voulu (`url_path`).
+    'my-day-export',
 }
 
 

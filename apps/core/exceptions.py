@@ -220,6 +220,8 @@ CODES_REMARQUABLES = (
     'entrepot_inactif',
     'session_d_un_autre',
     'stock_insuffisant',
+    # « Ma journée » d'un caissier ne se filtre pas (`reports/ma_journee.py`).
+    'journee_personnelle',
 )
 
 
