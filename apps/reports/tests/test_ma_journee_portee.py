@@ -153,6 +153,23 @@ class MaJourneePorteeTests(APITestCase):
         self.assertEqual(D(r.data['sales']['on_credit']), D('150'))
         self.assertEqual(r.data['sales']['on_credit_count'], 1)
 
+    def test_l_encaisse_NET_retire_la_monnaie_rendue(self):
+        from django.utils import timezone
+
+        from apps.cashbook.models import CashMovement
+
+        CashMovement.objects.create(
+            organization=self.org, movement_type=CashMovement.MovementType.CHANGE,
+            direction='out', amount=D('30'), currency='CDF', exchange_rate=D('1'),
+            balance_after=D('0'), sale=self.v_a, created_by=self.d['cashier_a'],
+            reference='MC-TEST-1', movement_date=timezone.now(),
+            description='Monnaie rendue',
+        )
+        r = self._appel(self.d['cashier_a'])
+        self.assertEqual(D(r.data['payments']['total']), D('500'))
+        self.assertEqual(D(r.data['payments']['change']), D('30'))
+        self.assertEqual(D(r.data['payments']['net']), D('470'))
+
     def test_l_encaisse_est_celui_du_RECEVEUR_hors_cagnotte(self):
         """60 reçus par B sur une vente de A sont dans le tiroir de B."""
         a = self._appel(self.d['cashier_a'])

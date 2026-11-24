@@ -437,8 +437,21 @@ def donnees_de_la_journee(viewset, request, org, membership, portee, jour=None) 
     ).aggregate(
         entrees=primary_sum('amount', filter=Q(direction='in')),
         sorties=primary_sum('amount', filter=Q(direction='out')),
+        monnaie=primary_sum(
+            'amount', filter=Q(movement_type=CashMovement.MovementType.CHANGE),
+        ),
     )
     entrees, sorties = caisse['entrees'] or ZERO, caisse['sorties'] or ZERO
+    # ┌──────────────────────────────────────────────────────────────────────┐
+    # │ UN RÈGLEMENT COMPTE LES BILLETS REMIS, LA MONNAIE SORT DE LA CAISSE. │
+    # │                                                                      │
+    # │ Vu au navigateur : 25 500 000 FC remis pour une vente de 11 049,2 $   │
+    # │ affichaient « Encaissé 11 086,96 $ », plus que la vente, et le        │
+    # │ caissier y lit une erreur. Le NET (remis moins monnaie rendue) est ce │
+    # │ qui reste au tiroir ; le détail par moyen garde le remis, et la       │
+    # │ monnaie s'écrit à part pour que les deux se rapprochent à l'œil.      │
+    # └──────────────────────────────────────────────────────────────────────┘
+    monnaie = caisse['monnaie'] or ZERO
 
     # --- Mouvements de stock --------------------------------------------------
     stock = None
@@ -485,6 +498,8 @@ def donnees_de_la_journee(viewset, request, org, membership, portee, jour=None) 
         'payments': {
             'count': sum(m['count'] for m in moyens),
             'total': _sou(sum((m['total'] for m in moyens), ZERO)),
+            'change': _sou(monnaie),
+            'net': _sou(sum((m['total'] for m in moyens), ZERO) - monnaie),
             'by_method': moyens,
         },
         'expenses': {
@@ -544,9 +559,11 @@ def build_day_spec(viewset, request, org, data: dict, portee: PorteeJournee) -> 
     ]
     if data['sales']['on_credit'] > ZERO:
         synthese.append((f'dont à crédit ({code})', argent(data['sales']['on_credit'])))
-    synthese.append((f'Encaissé ({code})', argent(data['payments']['total'])))
+    synthese.append((f'Encaissé net ({code})', argent(data['payments']['net'])))
     for moyen in data['payments']['by_method']:
         synthese.append((f"  {moyen['method']}", argent(moyen['total'])))
+    if data['payments']['change'] > ZERO:
+        synthese.append(('  Monnaie rendue', '-' + argent(data['payments']['change'])))
     synthese += [
         (f"Dépenses ({data['expenses']['count']})", argent(data['expenses']['total'])),
         ('Entrées de caisse', argent(data['cash']['cash_in'])),
