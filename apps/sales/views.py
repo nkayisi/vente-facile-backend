@@ -471,8 +471,13 @@ class SaleViewSet(
         # unité de conditionnement, variante) et tous les règlements, sur un
         # périmètre volontairement NON PAGINÉ - et `iterator(chunk_size=500)`
         # refaisait ce préchargement à chaque tranche.
-        if self.action in ('list', 'export'):
+        if self.action in ('list', 'export', 'today'):
             queryset = queryset.annotate(_items_count=Count('items'))
+        elif self.action == 'stats':
+            # Des agrégats seulement : rien à précharger, et l'annotation du
+            # nombre d'articles joindrait les lignes, ce qui multiplierait
+            # chaque total par le nombre d'articles de sa vente.
+            pass
         else:
             from django.db.models import Prefetch
 
@@ -617,21 +622,24 @@ class SaleViewSet(
 
     @action(detail=False, methods=['get'])
     def today(self, request):
-        """Retourne les ventes du jour avec pagination."""
-        organization = self.get_organization()
-        today = timezone.localdate()
-        
-        sales = Sale.objects.filter(
-            organization=organization,
-            sale_date__date=today,
-            is_deleted=False
-        ).select_related('customer', 'sold_by').order_by('-sale_date')
-        
+        """
+        Les ventes du jour, paginées, dans le PÉRIMÈTRE de la liste.
+
+        ⚠ Elle lisait `Sale.objects.filter(organization=...)` en direct : un
+        caissier y recevait les ventes de toute l'organisation, que `GET
+        /sales/` lui refuse une à une. Elle passe désormais par
+        `get_queryset` (entrepôts et auteur du rôle) puis par les filtres de la
+        liste : deux portes vers les mêmes ventes ne disent plus deux choses.
+        """
+        sales = self.filter_queryset(self.get_queryset()).filter(
+            sale_date__date=timezone.localdate(),
+        ).order_by('-sale_date')
+
         page = self.paginate_queryset(sales)
         if page is not None:
             serializer = SaleListSerializer(page, many=True)
             return self.get_paginated_response(serializer.data)
-        
+
         serializer = SaleListSerializer(sales, many=True)
         return Response(serializer.data)
 
@@ -647,67 +655,81 @@ class SaleViewSet(
 
     @action(detail=False, methods=['get'])
     def stats(self, request):
-        """Retourne les statistiques de ventes."""
-        organization = self.get_organization()
-        
-        # Paramètres de période
+        """
+        Les chiffres du hub Ventes, en DEVISE PRINCIPALE et dans le périmètre.
+
+        ⚠ Deux défauts refermés, tous deux sur le premier écran des ventes :
+
+        - le périmètre : `Sale.objects.filter(organization=...)` en direct, si
+          bien qu'un caissier lisait le chiffre d'affaires de toute
+          l'organisation sous le titre « Ventes du jour ». Il passe par
+          `get_queryset`, comme la liste qu'il résume ;
+        - la devise : `Sum('total')` additionnait des francs et des dollars, et
+          l'écran l'écrivait sous le symbole de la principale. `primary_sum`
+          convertit au taux FIGÉ de chaque vente, comme tous les rapports ; le
+          panier moyen divise le total CONVERTI, une moyenne brute ne valant
+          rien.
+        """
+        from apps.cashbook.services import primary_sum
+
         period = request.query_params.get('period', 'today')
         today = timezone.localdate()
-        
+
         if period == 'today':
             date_filter = {'sale_date__date': today}
         elif period == 'week':
-            start = today - timezone.timedelta(days=7)
-            date_filter = {'sale_date__date__gte': start}
+            date_filter = {'sale_date__date__gte': today - timezone.timedelta(days=7)}
         elif period == 'month':
-            start = today - timezone.timedelta(days=30)
-            date_filter = {'sale_date__date__gte': start}
+            date_filter = {'sale_date__date__gte': today - timezone.timedelta(days=30)}
         else:
             date_filter = {}
-        
-        sales = Sale.objects.filter(
-            organization=organization,
-            status='completed',
-            is_deleted=False,
-            **date_filter
+
+        sales = self.filter_queryset(self.get_queryset()).filter(
+            status='completed', **date_filter,
         )
-        
+
+        def argent(montant) -> str:
+            return str((montant or Decimal('0')).quantize(Decimal('0.01')))
+
         stats = sales.aggregate(
-            total_sales=Sum('total'),
-            total_tax=Sum('tax_amount'),
-            total_discount=Sum('discount_amount'),
-            count=Count('id')
+            total_sales=primary_sum('total'),
+            total_tax=primary_sum('tax_amount'),
+            total_discount=primary_sum('discount_amount'),
+            count=Count('id'),
         )
-        
-        avg_sale = 0
-        if stats['count'] and stats['count'] > 0 and stats['total_sales']:
-            avg_sale = stats['total_sales'] / stats['count']
-        
-        # Ventes par méthode de paiement
-        by_payment = Payment.objects.filter(
-            sale__in=sales,
-            status='completed'
-        ).values('payment_method__name').annotate(
-            total=Sum('amount'),
-            count=Count('id')
-        )
-        
-        # Ventes par type
-        by_type = sales.values('sale_type').annotate(
-            total=Sum('total'),
-            count=Count('id')
-        )
-        
+        count = stats['count'] or 0
+        average = stats['total_sales'] / count if count else Decimal('0')
+
+        by_payment = [
+            {
+                'payment_method__name': ligne['payment_method__name'],
+                'total': argent(ligne['total']),
+                'count': ligne['count'],
+            }
+            for ligne in Payment.objects.filter(
+                sale__in=sales.values('id'), status='completed',
+            ).values('payment_method__name').annotate(
+                total=primary_sum('amount', rate='sale__exchange_rate'),
+                count=Count('id'),
+            )
+        ]
+        by_type = [
+            {'sale_type': ligne['sale_type'], 'total': argent(ligne['total']), 'count': ligne['count']}
+            for ligne in sales.order_by().values('sale_type').annotate(
+                total=primary_sum('total'), count=Count('id'),
+            )
+        ]
+
         return Response({
             'summary': {
-                'total_sales': str(stats['total_sales'] or 0),
-                'total_tax': str(stats['total_tax'] or 0),
-                'total_discount': str(stats['total_discount'] or 0),
-                'count': stats['count'],
-                'average': str(avg_sale)
+                'total_sales': argent(stats['total_sales']),
+                'total_tax': argent(stats['total_tax']),
+                'total_discount': argent(stats['total_discount']),
+                'count': count,
+                'average': argent(average),
             },
-            'by_payment_method': list(by_payment),
-            'by_type': list(by_type)
+            'by_payment_method': by_payment,
+            'by_type': by_type,
         })
 
 

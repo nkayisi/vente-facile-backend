@@ -1995,17 +1995,25 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         
         # Mouvements de caisse convertis en devise principale, comme les ventes
         # ci-dessus (un mouvement en USD ne peut pas être sommé brut avec du CDF).
-        debt_collections = movements.filter(
+        #
+        # ⚠ LES TOTAUX ÉCARTENT LES MOUVEMENTS ANNULÉS, la liste les garde. Un
+        # mouvement annulé n'a pas bougé le tiroir : le compter faisait annoncer
+        # un flux net que les soldes d'ouverture et de clôture, eux, ne
+        # comptaient pas - deux chiffres du même rapport qui se contredisaient.
+        # La liste le montre, marqué : c'est ici qu'on vient chercher ce qui a
+        # été rectifié.
+        actifs = movements.filter(is_cancelled=False)
+        debt_collections = actifs.filter(
             movement_type='debt_collection'
         ).aggregate(total=primary_sum('amount'))['total']
 
         # Dépenses
-        expenses_movements = movements.filter(direction='out')
+        expenses_movements = actifs.filter(direction='out')
         expenses_total = expenses_movements.aggregate(total=primary_sum('amount'))['total']
         expenses_count = expenses_movements.count()
 
         # Flux net
-        income = movements.filter(direction='in').aggregate(total=primary_sum('amount'))['total']
+        income = actifs.filter(direction='in').aggregate(total=primary_sum('amount'))['total']
         net_cash_flow = income - expenses_total
         
         report_data = {
@@ -2037,7 +2045,8 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 'time': heure_locale(m.movement_date).time(),
                 'type': m.movement_type,
                 'type_display': m.get_movement_type_display(),
-                'description': m.description or '',
+                # Annulé : listé, marqué, et hors des totaux (voir plus haut).
+                'description': (m.description or '') + (' (annulé)' if m.is_cancelled else ''),
                 'reference': m.reference,
                 'amount': m.amount,
                 'direction': m.direction,
