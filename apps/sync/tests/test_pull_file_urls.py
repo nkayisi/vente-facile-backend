@@ -83,3 +83,30 @@ class UrlsDeFichierAuTirageTests(APITestCase):
             'apps.sync.pull.default_storage.url', side_effect=ValueError('nom invalide')
         ):
             self.assertEqual(self._ligne()['image'], 'products/photo-test.jpg')
+
+    @override_settings(PUBLIC_BACKEND_URL='http://127.0.0.1:8000')
+    def test_une_adresse_publique_locale_cede_a_l_adresse_de_la_requete(self):
+        # Le défaut du développement : 127.0.0.1 est le téléphone lui-même. Le
+        # tirage rend l'adresse que le terminal vient de joindre.
+        image = self._ligne()['image']
+        self.assertTrue(
+            image.startswith('http://testserver/media/'),
+            f"l'URL doit porter l'hôte de la requête, reçu : {image!r}",
+        )
+
+    @override_settings(PUBLIC_BACKEND_URL='')
+    def test_sans_adresse_publique_on_prend_celle_de_la_requete(self):
+        self.assertTrue(self._ligne()['image'].startswith('http://testserver/media/'))
+
+
+class AdresseLocaleTests(APITestCase):
+    def test_toute_la_plage_de_bouclage_est_locale(self):
+        from apps.sync.pull import est_adresse_locale
+
+        for base in ('http://127.0.0.1:8000', 'http://127.0.1.1', 'http://[::1]:8000',
+                     'http://0.0.0.0:8000', 'http://localhost', 'http://api.localhost'):
+            with self.subTest(base=base):
+                self.assertTrue(est_adresse_locale(base))
+        for base in ('https://api.exemple.cd', 'http://192.168.0.128:8005', 'http://10.0.2.2'):
+            with self.subTest(base=base):
+                self.assertFalse(est_adresse_locale(base))

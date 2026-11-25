@@ -37,11 +37,13 @@ queryset, en lisant l'AST du dépôt. Une règle qu'il faut se rappeler à chaqu
 appel finit par être oubliée.
 """
 import base64
+import ipaddress
 import json
 from dataclasses import dataclass, field
 from hashlib import blake2s
 from datetime import datetime
 from decimal import Decimal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.apps import apps
@@ -271,7 +273,60 @@ def _champs_fichier(model):
 _CHAMPS_FICHIER_CACHE = {}
 
 
-def _url_absolue(nom):
+def est_adresse_locale(base):
+    """
+    Vrai si `base` désigne la machine qui l'écrit (127.0.0.0/8, ::1, 0.0.0.0,
+    `localhost`).
+
+    Publique : `verifier_deploiement` la lit aussi, pour dire en production
+    qu'une telle adresse ne joint ni un terminal ni Moko. ⚠ Toute la plage de
+    bouclage compte (`127.0.1.1` est l'adresse par défaut d'un hôte Debian), pas
+    seulement `127.0.0.1`.
+    """
+    try:
+        hote = (urlsplit(base).hostname or '').lower()
+    except ValueError:
+        return False
+    if hote == 'localhost' or hote.endswith('.localhost'):
+        return True
+    try:
+        ip = ipaddress.ip_address(hote)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_unspecified
+
+
+def origine_des_fichiers(request=None):
+    """
+    L'origine qui préfixe les fichiers servis localement (`/media/...`).
+
+    +--------------------------------------------------------------------------+
+    | `PUBLIC_BACKEND_URL` VALAIT `http://127.0.0.1:8000` EN DÉVELOPPEMENT.    |
+    |                                                                          |
+    | Sur un téléphone, 127.0.0.1 est le téléphone lui-même : aucune photo     |
+    | d'article ne s'affichait, et rien ne le disait (le composant d'image     |
+    | échoue en silence). Une adresse LOCALE n'est donc jamais retenue : on    |
+    | prend à sa place l'origine de la requête, c'est-à-dire une adresse que   |
+    | le terminal vient de joindre - et sans S3, `/media/` est servi par ce    |
+    | même Django (`app/urls.py`).                                             |
+    |                                                                          |
+    | ⚠ Une adresse PUBLIQUE garde la priorité : c'est celle que Moko joint    |
+    |   pour ses rappels, donc la production la porte déjà, et elle ne dépend  |
+    |   pas d'un en-tête `Host` qu'un proxy pourrait réécrire.                 |
+    +--------------------------------------------------------------------------+
+    """
+    base = (getattr(settings, 'PUBLIC_BACKEND_URL', '') or '').rstrip('/')
+    if base and not est_adresse_locale(base):
+        return base
+    if request is not None:
+        try:
+            return request.build_absolute_uri('/').rstrip('/')
+        except Exception:
+            pass
+    return base
+
+
+def _url_absolue(nom, base=None):
     """
     L'URL publique d'un fichier range, depuis sa cle de stockage.
 
@@ -304,19 +359,22 @@ def _url_absolue(nom):
         return nom
     if url.startswith(('http://', 'https://', '//')):
         return url
-    base = (getattr(settings, 'PUBLIC_BACKEND_URL', '') or '').rstrip('/')
+    if base is None:
+        base = origine_des_fichiers()
     return f'{base}{url}' if base else url
 
 
-def _resoudre_fichiers(rows, model):
+def _resoudre_fichiers(rows, model, base=None):
     """Reecrit sur place les colonnes de fichier en URL publique."""
     champs = _champs_fichier(model)
     if not champs:
         return rows
+    if base is None:
+        base = origine_des_fichiers()
     for row in rows:
         for champ in champs:
             if champ in row:
-                row[champ] = _url_absolue(row[champ])
+                row[champ] = _url_absolue(row[champ], base)
     return rows
 
 
@@ -504,7 +562,7 @@ def _after_cursor(queryset, cursor, column='updated_at'):
     )
 
 
-def _attach_children(table, rows):
+def _attach_children(table, rows, base_fichiers=None):
     """
     Ajoute les enfants, en UNE requête par type d'enfant.
 
@@ -525,7 +583,7 @@ def _attach_children(table, rows):
         grouped = {pid: [] for pid in parent_ids}
         queryset = model.objects.filter(**{f'{child.parent_field}__in': parent_ids})
         for item in _resoudre_fichiers(
-            _rows(queryset, resolve_fields(model, child.fields)), model
+            _rows(queryset, resolve_fields(model, child.fields)), model, base_fichiers
         ):
             parent = item.get(f'{child.parent_field}_id')
             if parent in grouped:
@@ -534,7 +592,7 @@ def _attach_children(table, rows):
             by_id[pid][child.name] = items
 
 
-def read_page(table, organization, membership, cursor, limit):
+def read_page(table, organization, membership, cursor, limit, base_fichiers=None):
     """
     Une page de la table, plus le curseur de la suivante.
 
@@ -575,9 +633,10 @@ def read_page(table, organization, membership, cursor, limit):
             for row in page
         ],
         model,
+        base_fichiers,
     )
 
-    _attach_children(table, rows)
+    _attach_children(table, rows, base_fichiers)
     return rows, next_cursor, has_more
 
 
@@ -736,7 +795,11 @@ PULL_TABLES = (
     PullTable('payment_methods', 'sales.PaymentMethod'),
 
     # -- ce qui fait vendre
-    PullTable('products', 'products.Product', soft_delete=True),
+    # `revision=1` (2026-11-25) : les photos descendaient préfixées d'une adresse
+    # locale (`PUBLIC_BACKEND_URL` à 127.0.0.1), injoignable d'un téléphone. Les
+    # lignes déjà tirées gardaient cette URL : la révision fait effacer puis
+    # retirer CETTE table une fois, et les photos réapparaissent.
+    PullTable('products', 'products.Product', soft_delete=True, revision=1),
     PullTable('product_variants', 'products.ProductVariant', soft_delete=True),
     PullTable('price_lists', 'products.PriceList'),
     PullTable('product_prices', 'products.ProductPrice'),
@@ -980,6 +1043,7 @@ class SyncPullView(APIView):
             membership,
             decode_cursor(request.query_params.get('cursor')),
             limit,
+            base_fichiers=origine_des_fichiers(request),
         )
         deleted_ids, next_deleted, deleted_more = read_tombstones(
             table,

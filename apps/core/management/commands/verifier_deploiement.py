@@ -204,6 +204,18 @@ def configuration():
             "TRUSTED_PROXY_COUNT vaut 0 : derrière un proxy, toutes les requêtes "
             "partagent l'adresse du proxy.",
         ))
+    # Lu par le tirage pour préfixer les photos d'articles, et par Moko pour ses
+    # rappels. Une adresse locale ne désigne que le serveur lui-même : le tirage
+    # retombe alors sur l'adresse de la requête, mais Moko, lui, ne joint rien.
+    from apps.sync.pull import est_adresse_locale
+
+    base = (getattr(settings, 'PUBLIC_BACKEND_URL', '') or '').strip()
+    if not base or est_adresse_locale(base):
+        constats.append(Constat(
+            AVERTISSEMENT, 'configuration',
+            "PUBLIC_BACKEND_URL est vide ou local : les rappels Moko n'atteindront "
+            "pas ce serveur.",
+        ))
     if not constats:
         constats.append(Constat(OK, 'configuration', "Adresse du client : réglages présents."))
     return constats

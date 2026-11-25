@@ -70,15 +70,25 @@ class VerifierDeploiementTests(TestCase):
         PeriodicTask.objects.filter(name=TACHE_DE_PURGE).delete()
         self.assertEqual(_niveaux(taches_planifiees()), {ERREUR})
 
-    @override_settings(DEBUG=False, VF_EDGE_KEY='', TRUSTED_PROXY_COUNT=1)
+    @override_settings(DEBUG=False, VF_EDGE_KEY='', TRUSTED_PROXY_COUNT=1,
+                       PUBLIC_BACKEND_URL='https://api.exemple.cd')
     def test_sans_cle_de_bordure_le_journal_ment_et_on_le_dit(self):
         constats = configuration()
         self.assertEqual(_niveaux(constats), {AVERTISSEMENT})
         self.assertIn('VF_EDGE_KEY', constats[0].message)
 
-    @override_settings(DEBUG=False, VF_EDGE_KEY='secret', TRUSTED_PROXY_COUNT=1)
+    @override_settings(DEBUG=False, VF_EDGE_KEY='secret', TRUSTED_PROXY_COUNT=1,
+                       PUBLIC_BACKEND_URL='https://api.exemple.cd')
     def test_une_production_bien_reglee_passe(self):
         self.assertEqual(_niveaux(configuration()), {OK})
+
+    @override_settings(DEBUG=False, VF_EDGE_KEY='secret', TRUSTED_PROXY_COUNT=1,
+                       PUBLIC_BACKEND_URL='http://127.0.0.1:8005')
+    def test_une_adresse_publique_locale_se_dit(self):
+        # Moko ne joint pas 127.0.0.1 : ses rappels n'arriveraient jamais.
+        constats = configuration()
+        self.assertEqual(_niveaux(constats), {AVERTISSEMENT})
+        self.assertIn('PUBLIC_BACKEND_URL', constats[0].message)
 
     def test_la_commande_conclut_quand_tout_est_conforme(self):
         self._admin('chef@vf.test')

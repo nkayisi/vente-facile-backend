@@ -1,9 +1,12 @@
 """
 Serializers DRF pour l'app Organizations.
 """
+from django.core.files.storage import default_storage
+from django.db import transaction
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 from apps.settings.currency_validation import PRINCIPALE_FIGEE, valider_code_devise
+from .logo import normaliser_logo
 from .models import Organization, OrganizationMembership, Branch, OrganizationInvitation
 
 
@@ -170,6 +173,15 @@ class OrganizationCreateSerializer(serializers.ModelSerializer):
         """
         return valider_code_devise(value)
 
+    def validate_logo(self, value):
+        """Même normalisation qu'à la modification : seconde porte du même champ.
+
+        Sans elle, un logo posé à la création gardait son format et sa taille
+        d'origine, et le nom NEUF qui sert de clé de cache aux deux clients
+        n'était pas garanti (`apps/organizations/logo.py`).
+        """
+        return normaliser_logo(value)
+
 
 class OrganizationUpdateSerializer(serializers.ModelSerializer):
     """Serializer pour la mise à jour d'organisation."""
@@ -209,6 +221,35 @@ class OrganizationUpdateSerializer(serializers.ModelSerializer):
         if self.instance is not None and code != self.instance.currency:
             raise serializers.ValidationError(PRINCIPALE_FIGEE)
         return code
+
+    def validate_logo(self, value):
+        """
+        Le logo réécrit en PNG d'au plus 600 px, sous un nom neuf.
+
+        Voir `apps/organizations/logo.py` : c'est ce qui permet aux deux clients
+        d'imprimer sans jamais deviner un format, et de garder le logo en cache
+        sous son nom.
+        """
+        return normaliser_logo(value)
+
+    def update(self, instance, validated_data):
+        """
+        L'ancien fichier part au COMMIT, jamais avant.
+
+        Supprimé avant, un échec de l'écriture laisserait la fiche pointer vers
+        un fichier effacé : le logo disparaîtrait des tickets sans qu'aucune
+        erreur ne le dise.
+        """
+        ancien = instance.logo.name if instance.logo else ''
+        instance = super().update(instance, validated_data)
+        nouveau = instance.logo.name if instance.logo else ''
+        if 'logo' in validated_data and ancien and ancien != nouveau:
+            # ⚠ `robust=True` : la fiche est DÉJÀ écrite quand le rappel part.
+            # Sans lui, un stockage qui refuse la suppression (S3 indisponible)
+            # ferait répondre 500 à un envoi réussi, et le marchand le referait.
+            # Un fichier orphelin vaut mieux qu'une erreur qui ment.
+            transaction.on_commit(lambda: default_storage.delete(ancien), robust=True)
+        return instance
 
 
 # =============================================================================

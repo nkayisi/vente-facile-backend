@@ -573,6 +573,9 @@ class RevisionsDuTirageTests(_Perimetre):
         self.assertEqual(revisees, {
             'register_sessions',  # le fonds par devise (lot L13)
             'expenses', 'cash_movements', 'sale_returns', 'quotations',
+            # Les URL des photos : elles portaient l'adresse locale de
+            # `PUBLIC_BACKEND_URL`, injoignable d'un terminal (2026-11-25).
+            'products',
         })
 
     def test_la_case_change_le_jeton(self):

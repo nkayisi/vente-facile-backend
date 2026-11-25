@@ -15,7 +15,7 @@ from rest_framework.test import APITestCase
 from apps.inventory.models import Warehouse
 from apps.organizations.models import OrganizationMembership
 from apps.sales.tests._helpers import make_org_with_users
-from apps.sync.pull import PULL_TABLES_BY_NAME, SCOPE_TOKEN_ORG, scope_token
+from apps.sync.pull import PULL_TABLES_BY_NAME, SCOPE_TOKEN_ORG, _jeton_entrepot, scope_token
 
 
 class JetonDePerimetreTests(APITestCase):
@@ -44,11 +44,19 @@ class JetonDePerimetreTests(APITestCase):
         affectation. Y mêler le rôle ou les entrepôts ferait re-tirer le
         catalogue entier le jour où un magasinier reçoit un second dépôt.
         """
-        for nom in ('products', 'customers', 'categories'):
+        # ⚠ Le PÉRIMÈTRE est celui de l'organisation ; le jeton entier, lui,
+        #   peut porter une révision (`products`, le 2026-11-25) qui le suffixe
+        #   sans le rendre sensible au rôle ni aux affectations.
+        noms = ('products', 'customers', 'categories')
+        avant = {nom: scope_token(self._table(nom), self.gerant) for nom in noms}
+        self.gerant.assigned_warehouses.add(self.wh_b)
+        self.gerant._entrepots_affectes = None
+        for nom in noms:
             with self.subTest(table=nom):
-                self.assertEqual(
-                    scope_token(self._table(nom), self.gerant), SCOPE_TOKEN_ORG
-                )
+                table = self._table(nom)
+                self.assertEqual(_jeton_entrepot(table, self.gerant), SCOPE_TOKEN_ORG)
+                self.assertEqual(scope_token(table, self.gerant), avant[nom])
+                self.assertEqual(scope_token(table, self.proprio), avant[nom])
 
     def test_le_jeton_ne_bouge_pas_sans_raison(self):
         avant = scope_token(self._table('sales'), self.gerant)

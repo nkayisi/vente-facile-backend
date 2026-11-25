@@ -20,8 +20,9 @@ from apps.core.services import (
     OrganizationService, PermissionService, refuser_permissions_hors_portee,
 )
 from apps.subscriptions.services import SubscriptionService
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from apps.core.adresse import adresse_client
+from .logo import logo_du_recu
 from .models import Organization, OrganizationMembership, Branch, OrganizationInvitation
 from .serializers import (
     OrganizationListSerializer, OrganizationDetailSerializer,
@@ -229,6 +230,23 @@ class OrganizationViewSet(viewsets.ModelViewSet):
         organisation = super().get_object()
         if not organisation.is_active:
             raise EtablissementSuspendu(organisation)
+        if self.action in ('update', 'partial_update', 'destroy'):
+            # ⚠ `IsTenantAdmin` / `IsTenantOwner` jugent le rôle dans
+            # l'établissement de l'EN-TÊTE, et `get_queryset` rend tous ceux dont
+            # l'utilisateur est membre : le propriétaire d'une boutique A
+            # modifiait - ou SUPPRIMAIT - ainsi la fiche d'une boutique B où il
+            # n'est que caissier, logo compris. Modifier, c'est modifier
+            # l'établissement qu'on tient.
+            #
+            # On compare à l'appartenance que la permission vient de résoudre
+            # (`_get_membership`, mémoïsée sur la requête), jamais à la chaîne
+            # brute de l'en-tête : un UUID écrit en majuscules passe la
+            # permission et ne doit pas être refusé ici.
+            membership = _get_membership(self.request)
+            if membership is None or membership.organization_id != organisation.pk:
+                raise PermissionDenied(
+                    "Ouvrez cet établissement pour en modifier la fiche."
+                )
         return organisation
 
     def get_serializer_class(self):
@@ -284,6 +302,17 @@ class OrganizationViewSet(viewsets.ModelViewSet):
             'message': 'Organisation active changée',
             'organization': OrganizationDetailSerializer(organization).data
         })
+
+    @action(detail=True, methods=['get'], url_path='receipt-logo')
+    def receipt_logo(self, request, pk=None):
+        """
+        Le logo à imprimer en tête des tickets, en dataURL PNG.
+
+        Lisible par tout membre : c'est le caissier qui imprime. Sans logo,
+        `{"path": null}` - et le ticket sort sans logo. Voir
+        `apps/organizations/logo.py`.
+        """
+        return Response(logo_du_recu(self.get_object()))
 
     @action(detail=True, methods=['get'])
     def stats(self, request, pk=None):
