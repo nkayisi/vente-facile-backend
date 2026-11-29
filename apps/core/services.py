@@ -12,12 +12,20 @@ class OrganizationService:
     
     @staticmethod
     @transaction.atomic
-    def create_organization(user, name, business_type, **kwargs):
+    def create_organization(
+        user, name, business_type, *, extension=None, source='creation', **kwargs,
+    ):
         """
         Create a new organization with the user as owner.
         Also creates default branch, warehouse, register, payment methods,
         cashbook categories, currency, and trial subscription - l'utilisateur
         peut immédiatement encaisser sans étape de configuration manuelle.
+
+        ``extension`` et ``source`` ne vont PAS sur l'établissement : ils sont
+        transmis au point d'accroche ``etablissement_cree``
+        (``apps.core.extensions``). ``extension`` porte les champs que le
+        formulaire d'inscription ne déclare pas (un code de parrainage, par
+        exemple) ; ce service n'en connaît pas le sens.
         """
         from django.utils.text import slugify
         from apps.inventory.models import Warehouse
@@ -165,7 +173,22 @@ class OrganizationService:
         )
         
         PermissionService.assign_owner_permissions(user, organization)
-        
+
+        # ⚠ EN DERNIER, ET DANS LA TRANSACTION : un récepteur qui refuse (un code
+        # de parrainage inconnu) annule tout, compte compris quand l'appelant
+        # l'a créé dans la même transaction ; un récepteur défaillant, lui, ne
+        # fait rien échouer (`diffuser_protege`).
+        from apps.core.extensions import diffuser_protege, etablissement_cree
+
+        diffuser_protege(
+            etablissement_cree,
+            sender=Organization,
+            organization=organization,
+            user=user,
+            extension=dict(extension or {}),
+            source=source,
+        )
+
         return organization
 
     @staticmethod

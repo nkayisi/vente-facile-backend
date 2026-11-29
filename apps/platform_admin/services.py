@@ -141,6 +141,10 @@ class PlatformPermissionService:
         'support_notes.create',
         # ⚠ PAS `exports.run` : un export emporte la liste de tous les marchands
         # hors de l'application, ce qu'aucune consultation ne fait.
+        # Le parrainage : le support LIT (décision du 2026-11-26) ; créer un
+        # partenaire, fixer un taux ou enregistrer un versement reste au
+        # super-administrateur.
+        'partners.view',
     })
 
     ROLE_PERMISSIONS = {

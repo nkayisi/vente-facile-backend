@@ -4,6 +4,7 @@ Serializers DRF pour l'app Users.
 from rest_framework import serializers
 from django.contrib.auth.password_validation import validate_password
 from apps.settings.currency_validation import valider_code_devise
+from .inscription import DEVISE_REQUISE, numeros_de_l_inscription
 from .models import User, UserActivity
 
 
@@ -131,6 +132,23 @@ class RegisterWithOrganizationSerializer(serializers.Serializer):
     """
     Serializer pour l'inscription complète avec création de boutique.
     Crée User + Organization + Subscription en une seule étape.
+
+    ┌──────────────────────────────────────────────────────────────────────┐
+    │ UN SEUL TÉLÉPHONE, CELUI DU PROPRIÉTAIRE, ET IL EST OBLIGATOIRE.     │
+    │                                                                      │
+    │ Le formulaire en demandait deux (le vendeur, facultatif, et la       │
+    │ boutique) pour le même commerçant. Il n'en reste qu'un, saisi avec   │
+    │ les informations du propriétaire (`phone`) : il est rangé sur son    │
+    │ compte ET devient le téléphone de départ de la boutique (tickets,    │
+    │ relances), que le propriétaire change ensuite dans ses paramètres.   │
+    │                                                                      │
+    │ ⚠ `organization_phone` reste ACCEPTÉ : un terminal antérieur l'envoie │
+    │ (obligatoire chez lui) avec un `phone` souvent vide. L'un remplace   │
+    │ l'autre quand il manque ; s'ils diffèrent, chacun garde le sien.     │
+    │                                                                      │
+    │ ⚠ AUCUNE DEVISE PAR DÉFAUT. Elle ne se change plus après la création │
+    │ : le marchand la choisit lui-même, et le serveur ne la devine pas.   │
+    └──────────────────────────────────────────────────────────────────────┘
     """
     
     # Informations utilisateur
@@ -139,16 +157,13 @@ class RegisterWithOrganizationSerializer(serializers.Serializer):
     password_confirm = serializers.CharField(write_only=True)
     first_name = serializers.CharField(max_length=150)
     last_name = serializers.CharField(max_length=150)
+    #: Le seul numéro : obligatoire, contrôlé dans `validate` (voir l'encadré).
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
     
     # Informations boutique
     organization_name = serializers.CharField(max_length=255)
-    organization_phone = serializers.CharField(
-        max_length=20,
-        required=True,
-        allow_blank=False,
-        trim_whitespace=True,
-    )
+    #: L'ancien nom du même numéro, encore envoyé par les terminaux antérieurs.
+    organization_phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
     business_type = serializers.ChoiceField(
         choices=[
             ('boutique', 'Boutique'),
@@ -160,7 +175,7 @@ class RegisterWithOrganizationSerializer(serializers.Serializer):
         ],
         default='boutique'
     )
-    currency = serializers.CharField(max_length=3, default='CDF')
+    currency = serializers.CharField(max_length=3, error_messages=DEVISE_REQUISE)
     country = serializers.CharField(max_length=100, default='RDC')
 
     def validate_currency(self, value):
@@ -184,37 +199,35 @@ class RegisterWithOrganizationSerializer(serializers.Serializer):
             raise serializers.ValidationError({
                 'password_confirm': 'Les mots de passe ne correspondent pas.'
             })
-        return data
+        return {**data, **numeros_de_l_inscription(data.get('phone', ''), data.get('organization_phone', ''))}
+
+    #: Transmis au point d'accroche ``etablissement_cree`` : d'où vient la création.
+    SOURCE = 'registration'
 
     def create(self, validated_data):
-        from apps.core.services import OrganizationService
-        
-        # Extraire les données
+        from .inscription import champs_hors_formulaire, creer_compte_et_etablissement
+
         password = validated_data.pop('password')
         validated_data.pop('password_confirm')
-        
-        org_name = validated_data.pop('organization_name')
-        organization_phone = validated_data.pop('organization_phone')
-        business_type = validated_data.pop('business_type')
-        currency = validated_data.pop('currency')
-        country = validated_data.pop('country')
-        
-        # Créer l'utilisateur
-        user = User.objects.create(**validated_data)
-        user.set_password(password)
-        user.save()
-        
-        # Créer l'organisation avec subscription trial
-        organization = OrganizationService.create_organization(
-            user=user,
-            name=org_name,
-            business_type=business_type,
-            phone=organization_phone,
-            currency=currency,
-            country=country
+
+        etablissement = {
+            'name': validated_data.pop('organization_name'),
+            'business_type': validated_data.pop('business_type'),
+            'phone': validated_data.pop('organization_phone'),
+            'currency': validated_data.pop('currency'),
+            'country': validated_data.pop('country'),
+        }
+
+        # ⚠ Compte ET établissement dans la même transaction : voir
+        # `apps/users/inscription.py`. Les champs que ce formulaire ne déclare
+        # pas partent au point d'accroche, sans que ce module en connaisse le sens.
+        return creer_compte_et_etablissement(
+            compte=validated_data,
+            mot_de_passe=password,
+            etablissement=etablissement,
+            extension=champs_hors_formulaire(self.initial_data, self.fields),
+            source=self.SOURCE,
         )
-        
-        return user
 
 
 class UserUpdateSerializer(serializers.ModelSerializer):
@@ -316,6 +329,22 @@ class TokenResponseSerializer(serializers.Serializer):
     user = UserDetailSerializer()
 
 
+def profil_des_modules(user, request, deja) -> dict:
+    """Ce que les modules branchés ajoutent au profil rendu par la connexion.
+
+    Les DEUX portes l'appellent (le back-office par `/auth/token/`, le terminal
+    par `/auth/login/`) : un module qui aiguille un compte vers son espace doit
+    être entendu des deux, sans quoi le terminal ouvrirait une session que le
+    web aurait conduite ailleurs. Rien n'est ajouté à `/users/me/`, dont les
+    budgets de requêtes sont tenus.
+    """
+    from apps.core.extensions import contributions, profil_de_connexion
+
+    return contributions(
+        profil_de_connexion, sender=User, deja=set(deja), user=user, request=request,
+    )
+
+
 class CustomTokenObtainPairSerializer(serializers.Serializer):
     """
     Custom JWT serializer that includes user info in the token response.
@@ -341,20 +370,23 @@ class CustomTokenObtainPairSerializer(serializers.Serializer):
 
         refresh = JetonDeSession.for_user(user)
 
+        profil = {
+            'id': str(user.id),
+            'email': user.email,
+            'first_name': user.first_name,
+            'last_name': user.last_name,
+            # Le back-office le range dans sa session et y conduit d'office.
+            'must_change_password': user.must_change_password,
+            # ⚠ « peut entrer dans l'administration », pas le booléen brut :
+            # `is_staff` se pose aussi depuis l'admin Django sans rôle, et le
+            # back-office routerait ce compte vers des écrans qui lui sont
+            # tous refusés. Le rôle lui-même se lit sur `/platform-admin/me/`.
+            'is_staff': est_admin_plateforme(user),
+        }
+        profil.update(profil_des_modules(user, self.context.get('request'), profil))
+
         return {
             'access': str(refresh.access_token),
             'refresh': str(refresh),
-            'user': {
-                'id': str(user.id),
-                'email': user.email,
-                'first_name': user.first_name,
-                'last_name': user.last_name,
-                # Le back-office le range dans sa session et y conduit d'office.
-                'must_change_password': user.must_change_password,
-                # ⚠ « peut entrer dans l'administration », pas le booléen brut :
-                # `is_staff` se pose aussi depuis l'admin Django sans rôle, et le
-                # back-office routerait ce compte vers des écrans qui lui sont
-                # tous refusés. Le rôle lui-même se lit sur `/platform-admin/me/`.
-                'is_staff': est_admin_plateforme(user),
-            },
+            'user': profil,
         }

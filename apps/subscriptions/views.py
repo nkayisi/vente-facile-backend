@@ -25,7 +25,7 @@ from .serializers import (
     SubscriptionPaymentSerializer,
     InvoiceSerializer,
 )
-from .services import MokoActivationDeferred, SubscriptionService, peut_regler_abonnement
+from .services import MokoActivationDeferred, SubscriptionService, montant_du_cycle, peut_regler_abonnement
 from .moko_client import (
     initiate_payment_v2,
     get_payment_status_v2,
@@ -50,14 +50,6 @@ class MokoCallbackThrottle(AnonParAdresse):
 
 
 logger = logging.getLogger(__name__)
-
-
-def _subscription_checkout_amount(plan, billing_cycle: str) -> Decimal:
-    if billing_cycle == 'yearly':
-        return plan.price_yearly
-    if billing_cycle == 'quarterly':
-        return plan.price_monthly * Decimal('3')
-    return plan.price_monthly
 
 
 def _normalize_customer_number(raw: str) -> str:
@@ -404,7 +396,7 @@ class SubscriptionViewSet(viewsets.GenericViewSet):
             )
         except ValidationError as e:
             return Response(e.detail, status=status.HTTP_400_BAD_REQUEST)
-        amount_dec = _subscription_checkout_amount(plan, data['billing_cycle'])
+        amount_dec = montant_du_cycle(plan, data['billing_cycle'])
         if amount_dec <= 0:
             return Response(
                 {'detail': 'Ce plan ne nécessite pas de paiement en ligne.'},

@@ -30,7 +30,8 @@ from .serializers import (
     UserCreateSerializer, UserUpdateSerializer,
     ChangePasswordSerializer, ResetPasswordRequestSerializer, ResetPasswordConfirmSerializer,
     UserActivitySerializer, LoginSerializer, TokenResponseSerializer,
-    RegisterWithOrganizationSerializer, CustomTokenObtainPairSerializer
+    RegisterWithOrganizationSerializer, CustomTokenObtainPairSerializer,
+    profil_des_modules,
 )
 
 
@@ -380,10 +381,13 @@ class LoginView(APIView):
             user_agent=request.META.get('HTTP_USER_AGENT', '')
         )
         
+        profil = dict(UserDetailSerializer(user).data)
+        profil.update(profil_des_modules(user, request, profil))
+
         return Response({
             'access': str(refresh.access_token),
             'refresh': str(refresh),
-            'user': UserDetailSerializer(user).data
+            'user': profil,
         })
 
 

@@ -28,6 +28,20 @@ from apps.settings.models import Currency
 from .models import Plan, Subscription, SubscriptionPayment, Invoice, InvoiceItem, GlobalConfig
 
 
+def montant_du_cycle(plan, cycle: str) -> Decimal:
+    """Ce qu'un cycle de facturation coûte, au prix ACTUEL du plan.
+
+    Le seul calcul du prix d'un cycle : le paiement Mobile Money le demande, et
+    l'estimation des gains du parrainage le relit. ⚠ Pas `Plan.get_price`, qui
+    rend le prix MENSUEL pour un trimestre.
+    """
+    if cycle == Plan.BillingCycle.YEARLY:
+        return plan.price_yearly
+    if cycle == Plan.BillingCycle.QUARTERLY:
+        return plan.price_monthly * Decimal('3')
+    return plan.price_monthly
+
+
 def _default_plan_currency():
     return Currency.objects.filter(code="USD", is_active=True).first()
 
@@ -957,6 +971,18 @@ class SubscriptionService:
         )
         pending_payment.invoice = invoice
         pending_payment.save(update_fields=['invoice', 'updated_at'])
+
+        # ⚠ L'ARGENT ENCAISSÉ PRIME : l'annonce part APRÈS le commit, et rien de
+        # ce qu'en font les modules branchés (le parrainage calcule ses
+        # commissions) ne peut faire échouer cette confirmation. Seule la vraie
+        # transition l'envoie : un `already_done` est sorti plus haut.
+        from apps.core.extensions import diffuser_apres_commit, paiement_abonnement_confirme
+
+        diffuser_apres_commit(
+            paiement_abonnement_confirme,
+            sender=SubscriptionPayment,
+            payment_id=pending_payment.pk,
+        )
 
         return {
             'already_done': False,

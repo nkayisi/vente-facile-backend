@@ -79,6 +79,8 @@ LOCAL_APPS = [
     'apps.settings',
     'apps.platform_admin',
     'apps.sync',
+    # Parrainage : toujours installé (schéma stable), éteint par `PARTNERS_ENABLED`.
+    'apps.partners',
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
@@ -411,6 +413,16 @@ TOKEN_CACHE_TTL = config('TOKEN_CACHE_TTL', default=3600, cast=int)
 SUBSCRIPTION_ENFORCE_IN_DEBUG = config(
     'SUBSCRIPTION_ENFORCE_IN_DEBUG', default=False, cast=bool
 )
+# Parrainage (partenaires et agents de terrain), `apps.partners`.
+#
+# Premier des deux niveaux d'interrupteur : à faux, le module ne se branche à
+# aucun point d'accroche, ses routes répondent 404 (sauf `partners/etat/`) et
+# ses tâches ne font rien. Le second niveau, l'ouverture des nouveaux
+# parrainages, se règle à chaud dans l'administration.
+PARTNERS_ENABLED = config('PARTNERS_ENABLED', default=False, cast=bool)
+# Les pièces d'identité des partenaires : HORS de `/media/`, qui est public.
+# ⚠ En production, un volume persistant (le dossier d'un conteneur disparaît).
+PARTNERS_PRIVATE_ROOT = config('PARTNERS_PRIVATE_ROOT', default=str(BASE_DIR / 'prive'))
 PENDING_META_TTL_SECONDS = config(
     'PENDING_META_TTL_SECONDS',
     default=172800,

@@ -173,3 +173,59 @@ class InscriptionEnFrancCFATests(APITestCase):
         )
         self.assertFalse(Organization.objects.filter(name='Boutique de Douala').exists())
         self.assertEqual(User.objects.count(), avant_comptes)
+
+
+class ChampsDeLaBoutiqueTests(APITestCase):
+    """Un seul téléphone (celui du propriétaire, obligatoire) et aucune devise par défaut.
+
+    ⚠ Le serializer mettait « CDF » quand rien n'arrivait : une présélection
+    cachée, sur un choix qui ne se change plus après la création.
+    """
+
+    def setUp(self):
+        cache.clear()
+
+    def _valide(self, **extra):
+        s = RegisterWithOrganizationSerializer(data=_corps(currency='XAF', **extra))
+        return s, s.is_valid()
+
+    def test_sans_devise_l_inscription_est_refusee(self):
+        s = RegisterWithOrganizationSerializer(data=_corps())
+        self.assertFalse(s.is_valid())
+        self.assertEqual(str(s.errors['currency'][0]), "Choisissez la devise de l'établissement.")
+
+    def test_une_devise_vide_est_refusee(self):
+        s = RegisterWithOrganizationSerializer(data=_corps(currency=''))
+        self.assertFalse(s.is_valid())
+        self.assertEqual(str(s.errors['currency'][0]), "Choisissez la devise de l'établissement.")
+
+    def test_sans_aucun_numero_le_refus_porte_sur_le_telephone_du_proprietaire(self):
+        s, ok = self._valide(phone='  ', organization_phone='')
+        self.assertFalse(ok)
+        self.assertEqual(str(s.errors['phone'][0]), 'Le numéro de téléphone est obligatoire.')
+
+    def test_le_numero_du_proprietaire_sert_aussi_a_la_boutique(self):
+        corps = _corps(currency='XAF', phone='+237699999999')
+        del corps['organization_phone']
+        reponse = self.client.post('/api/v1/auth/register-with-organization/', corps, format='json')
+        self.assertEqual(reponse.status_code, status.HTTP_201_CREATED, reponse.data)
+        self.assertEqual(User.objects.get(email='marchand@test.vf').phone, '+237699999999')
+        organisation = Organization.objects.get(name='Boutique de Douala')
+        self.assertEqual((organisation.phone, organisation.city), ('+237699999999', ''))
+
+    def test_un_terminal_anterieur_qui_n_envoie_que_le_numero_de_la_boutique(self):
+        """Il exigeait `organization_phone` et laissait `phone` facultatif, souvent vide."""
+        s, ok = self._valide(phone='', organization_phone='+237600000001')
+        self.assertTrue(ok, s.errors)
+        self.assertEqual(
+            (s.validated_data['phone'], s.validated_data['organization_phone']),
+            ('+237600000001', '+237600000001'),
+        )
+
+    def test_deux_numeros_differents_restent_chacun_a_sa_place(self):
+        s, ok = self._valide(phone='+237600000000', organization_phone='+237600000001')
+        self.assertTrue(ok, s.errors)
+        self.assertEqual(
+            (s.validated_data['phone'], s.validated_data['organization_phone']),
+            ('+237600000000', '+237600000001'),
+        )

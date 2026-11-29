@@ -37,6 +37,8 @@ api_v1_patterns = [
     path('settings/', include('apps.settings.urls')),
     path('', include('apps.subscriptions.urls')),
     path('platform-admin/', include('apps.platform_admin.urls')),
+    # Parrainage : monté en permanence ; ses vues répondent 404 module éteint.
+    path('partners/', include('apps.partners.urls')),
     
     # Sync API : /sync/pull/ et /sync/operations/ pour vf-marchand, plus
     # l'ancien /sync/ conserve pour l'application heritee.

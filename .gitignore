@@ -106,3 +106,6 @@ Thumbs.db
 vente_facile
 Pipfile
 Pipfile.lock
+
+# Pièces d'identité des partenaires (stockage privé du parrainage).
+/prive/

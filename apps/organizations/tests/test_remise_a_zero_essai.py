@@ -243,6 +243,11 @@ class ClassementDesModelesTests(APITestCase):
         # Les notes du support : même nature, une trace de l'éditeur que le
         # marchand ne voit pas et ne doit pas pouvoir effacer.
         'platform_admin.SupportNote',
+        # Qui a amené l'établissement (parrainage) : la relation de la boutique
+        # avec un partenaire de l'éditeur. L'effacer à la remise à zéro d'un
+        # essai retirerait au partenaire une boutique qu'il a bel et bien
+        # apportée, et les commissions qu'elle lui doit.
+        'partners.Attribution',
     }
 
     def test_le_balayage_trouve_bien_des_modeles(self):

@@ -59,5 +59,10 @@ PLATFORM_PERMISSION_CATALOG = frozenset(
         "exports.run",
         # Arrêter celle d'un autre : réservé au super-administrateur
         "impersonation.end",
+        # Parrainage (module `apps.partners`, qui garde ses propres vues) :
+        # consulter, gérer les partenaires et agents, enregistrer un versement.
+        "partners.view",
+        "partners.manage",
+        "partner_payouts.create",
     }
 )
