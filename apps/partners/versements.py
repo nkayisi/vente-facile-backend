@@ -32,7 +32,7 @@ from apps.core.exports import currency_decimals
 from .evaluation import mois_de
 from .evenements import signaler
 from .journal import Acte, Role, consigner
-from .models import CommissionLine, FieldAgent, MonthlyStatement, Partner, PartnerEvent, Payout
+from .models import MONTANT, CommissionLine, FieldAgent, MonthlyStatement, Partner, PartnerEvent, Payout
 from .refus import Refus
 
 ZERO = Decimal('0')
@@ -61,6 +61,10 @@ def debiteur_de(*, partenaire=None, agent=None):
     return None
 
 
+#: Le premier montant que la colonne ne porte plus : 14 chiffres dont 2 décimales.
+PLAFOND_MONTANT = Decimal(10) ** (MONTANT['max_digits'] - MONTANT['decimal_places'])
+
+
 def lire_montant(saisie, devise) -> Decimal:
     try:
         montant = Decimal(str(saisie).replace(' ', '').replace(' ', '').replace(',', '.'))
@@ -68,6 +72,10 @@ def lire_montant(saisie, devise) -> Decimal:
         raise Refus('Montant illisible.', 'montant_illisible') from None
     if not montant.is_finite() or montant <= 0:
         raise Refus('Le montant doit être positif.', 'montant_illisible')
+    if montant >= PLAFOND_MONTANT:
+        # La colonne (`models.MONTANT`) n'en porte pas plus : au-delà, la base
+        # refusait l'écriture par une erreur 500 au lieu d'un refus nommé.
+        raise Refus('Ce montant est trop grand : vérifiez la saisie.', 'montant_illisible')
     decimales = currency_decimals(devise)
     if montant != montant.quantize(Decimal(1).scaleb(-decimales)):
         raise Refus(_phrase_decimales(devise, decimales), 'montant_illisible')

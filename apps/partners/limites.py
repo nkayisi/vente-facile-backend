@@ -24,3 +24,18 @@ class VerificationDeCode(SimpleRateThrottle):
 class VerificationDeCodeParJour(VerificationDeCode):
     scope = 'partners_code_jour'
     rate = '500/day'
+
+
+class RappelDeMoko(SimpleRateThrottle):
+    """Le rappel de l'opérateur, ouvert sans compte : une rafale par adresse.
+
+    Moko rappelle une fois par paiement, et rejoue en cas d'échec ; 120 par
+    minute laissent passer tous les rappels honnêtes et coupent une salve.
+    """
+
+    scope = 'partners_rappel_moko'
+    rate = '120/min'
+
+    def get_cache_key(self, request, view):
+        ident = adresse_client(request) or self.get_ident(request)
+        return self.cache_format % {'scope': self.scope, 'ident': ident}

@@ -283,6 +283,172 @@ def is_payment_pending_v2(status: str) -> bool:
     return status.lower() in ("submitted", "pending", "processing")
 
 
-# =============================================================================
-# Fonctions de compatibilité avec l'ancien code (à supprimer progressivement)
-# =============================================================================
+# ─────────────────────────────────────────────────────────────────────────────
+# Les aides partagées par les deux paiements Mobile Money de la plateforme :
+# l'abonnement d'un établissement, et le matériel que le réseau de parrainage
+# reverse. Elles vivaient, privées, dans `views.py` des abonnements ;
+# `tests/test_moko_rappel.py` fixe le comportement qu'elles doivent garder.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def normaliser_numero(brut: str) -> str:
+    """Le numéro tel que Moko l'attend : les chiffres seuls."""
+    return "".join(c for c in (brut or "").strip() if c.isdigit())
+
+
+def corps_en_erreur(data) -> bool:
+    """Moko a refusé l'initiation (ou rendu un corps qui n'est pas un objet)."""
+    if not isinstance(data, dict):
+        return True
+    return str(data.get("Status", "")).strip().lower() == "error"
+
+
+def accuse_de_reception(data) -> bool:
+    """Moko a accusé réception de l'initiation."""
+    if not isinstance(data, dict):
+        return False
+    return str(data.get("Status", "")).strip().lower() == "success"
+
+
+def secret_de_rappel() -> str:
+    return getattr(settings, "MOKO_CALLBACK_SECRET", "") or ""
+
+
+def adresse_de_rappel(chemin: str) -> str:
+    """L'adresse que Moko rappellera, jeton compris s'il est configuré.
+
+    ⚠ Le jeton voyage en paramètre d'adresse : c'est le chemin que Moko emploie
+    aujourd'hui. Il se lit donc dans les journaux d'accès d'un mandataire, et
+    c'est pourquoi un rappel ne doit pas être cru sur parole.
+    """
+    adresse = f"{settings.PUBLIC_BACKEND_URL.rstrip('/')}/{chemin.lstrip('/')}"
+    secret = secret_de_rappel()
+    if secret:
+        adresse = f"{adresse}?{urlencode({'token': secret})}"
+    return adresse
+
+
+def rappel_autorise(entetes, parametres) -> bool:
+    """Le jeton du rappel, dans l'ordre : Bearer, X-Webhook-Token, ``?token=``.
+
+    Sans secret configuré, tout rappel passe : c'est le comportement de
+    développement, et `partners.E001` l'interdit hors DEBUG dès que le
+    parrainage est allumé.
+    """
+    import hmac
+
+    attendu = secret_de_rappel()
+    if not attendu:
+        return True
+    autorisation = entetes.get("Authorization", "") or ""
+    fourni = ""
+    if autorisation.lower().startswith("bearer "):
+        fourni = autorisation[7:].strip()
+    if not fourni:
+        fourni = entetes.get("X-Webhook-Token", "") or ""
+    if not fourni:
+        fourni = parametres.get("token", "") or ""
+        if fourni:
+            logger.warning(
+                "MOKO callback: secret reçu en query string (deprecated). "
+                "Migrer côté Moko vers Authorization: Bearer."
+            )
+    if not fourni or not hmac.compare_digest(fourni, attendu):
+        logger.warning("MOKO callback: invalid or missing secret")
+        return False
+    return True
+
+
+class Rappel:
+    """Ce qu'un rappel de Moko dit, quel que soit son format (v2 ou ancien)."""
+
+    __slots__ = ("reference", "statut", "description", "montant")
+
+    def __init__(self, reference, statut, description, montant):
+        self.reference = reference
+        self.statut = statut
+        self.description = description
+        self.montant = montant
+
+
+def lire_rappel(corps: dict) -> Rappel:
+    """La référence, le statut, la description et le montant d'un rappel."""
+    reference = statut = None
+    description = ""
+    montant = None
+
+    paiement = corps.get("payment")
+    if isinstance(paiement, dict):
+        reference = paiement.get("reference")
+        statut = paiement.get("status")
+        description = paiement.get("description") or ""
+        if "amount" in paiement:
+            montant = paiement.get("amount")
+
+    if not reference:
+        reference = corps.get("Reference") or corps.get("reference")
+    if not statut:
+        statut = (
+            corps.get("Trans_Status")
+            or corps.get("trans_status")
+            or corps.get("status")
+            or ""
+        )
+    if not description:
+        description = (
+            corps.get("Trans_Status_Description")
+            or corps.get("Status_Description")
+            or corps.get("description")
+            or ""
+        )
+    if montant is None:
+        montant = corps.get("amount") or corps.get("Amount")
+    return Rappel(reference, statut, description, montant)
+
+
+def montant_du_rappel(montant):
+    """Le montant annoncé, en `Decimal` ; ``None`` s'il est illisible.
+
+    ⚠ `decimal.InvalidOperation` n'est ni un `ValueError` ni un `TypeError` :
+    un montant comme « dix » faisait répondre 500 au rappel, que Moko rejoue,
+    au lieu du 400 que le code voulait rendre.
+
+    ⚠ « NaN » se LIT, lui (et le JSON de Python accepte ``NaN`` nu) : c'est la
+    comparaison suivante qui levait `InvalidOperation`, donc le même 500. Un
+    montant qui n'est pas fini est illisible.
+    """
+    from decimal import Decimal, InvalidOperation
+
+    try:
+        valeur = Decimal(str(montant))
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+    return valeur if valeur.is_finite() else None
+
+
+def filtre_de_cadence(cadence, maintenant):
+    """Les tentatives DUES selon une cadence ``{statut: ((âge max, intervalle), …)}``,
+    en SQL, sans la clause « jamais interrogée » que chaque appelant ajoute.
+
+    ⚠ En SQL, et AVANT le plafond de lot : filtrée après la coupe, de vieux
+    échecs hors cadence occuperaient tout le lot et évinceraient une tentative
+    fraîche, celle dont l'argent peut être en transit. C'est le corps commun du
+    rapprochement des abonnements et de celui du matériel.
+    """
+    from functools import reduce
+    from operator import or_
+
+    from django.db.models import Q
+
+    dus = []
+    for statut, paliers in cadence.items():
+        borne_haute = None  # âge minimal du palier, sous forme de date
+        for age_max, intervalle in paliers:
+            palier = Q(status=statut, last_reconciled_at__lte=maintenant - intervalle)
+            if borne_haute is not None:
+                palier &= Q(created_at__lte=borne_haute)
+            if age_max is not None:
+                palier &= Q(created_at__gt=maintenant - age_max)
+                borne_haute = maintenant - age_max
+            dus.append(palier)
+    return reduce(or_, dus)

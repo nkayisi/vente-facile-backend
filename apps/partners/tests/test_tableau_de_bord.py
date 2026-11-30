@@ -170,8 +170,14 @@ class EspaceTests(_Tableau):
         self.boutique_payante(partenaire=self.partenaire, agent=self.agent)
         r = self.lire(self.agent.user, ESPACE)
         self.assertEqual(r.status_code, 200, r.data)
-        self.assertEqual(set(r.data), {'period', 'kpis', 'money', 'series', 'funnel', 'relances', 'estimate', 'objective', 'prospects'})
-        self.assertEqual(set(r.data['money']), {'earned', 'received', 'due_to_me'})
+        self.assertEqual(set(r.data), {
+            'period', 'kpis', 'money', 'equipment', 'series', 'funnel', 'relances', 'estimate', 'objective', 'prospects',
+        })
+        self.assertEqual(set(r.data['money']), {'earned', 'earned_by_origin', 'received', 'due_to_me'})
+        self.assertEqual(set(r.data['equipment']), {
+            'sales_settled', 'sales_settled_count', 'awaiting_payment', 'awaiting_over_7_days', 'units_held',
+            'stock_value',
+        })
         self.assertEqual({x['currency']: x['value'] for x in r.data['money']['earned']}, {'USD': '8.00'})
         fuites = INTERDITES & set(_cles(r.data))
         self.assertEqual(fuites, set(), fuites)

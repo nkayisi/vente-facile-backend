@@ -31,7 +31,7 @@ from apps.core.bulk import bulk_update_rows
 from . import codes as regles_codes, demandes, documents, objectifs, pilotage, prospects, relances, services, versements
 from .evaluation import mois_de
 from .journal import Acte, Role, consigner
-from .lectures import avec_abonnement, avec_niveau_d_usage, soldes, tableau_des_soldes
+from .lectures import RELATIONS_ORIGINE, avec_abonnement, avec_niveau_d_usage, soldes, tableau_des_soldes
 from .models import (
     AgentTerms,
     Attribution,
@@ -118,7 +118,9 @@ class MoiView(APIView):
         if m.role == PARTENAIRE:
             conditions = services.conditions_courantes(m.partenaire)
             reponse['contract'] = {
-                'rate': str(conditions.rate), 'start': conditions.contract_start, 'end': conditions.contract_end,
+                'rate': None if conditions.rate is None else str(conditions.rate),
+                'equipment_rate': None if conditions.equipment_rate is None else str(conditions.equipment_rate),
+                'start': conditions.contract_start, 'end': conditions.contract_end,
             } if conditions else None
         else:
             reponse['partner'] = {'name': str(m.agent.partner)} if m.agent.partner_id else None
@@ -188,6 +190,9 @@ class EtablissementsView(APIView):
         terme = (p.get('q') or '').strip()
         if terme:
             base = base.filter(Q(organization__name__icontains=terme) | Q(organization__city__icontains=terme))
+        if p.get('ouvert') in ('true', '1'):
+            # Les seules boutiques qu'on peut encore choisir comme acheteuse d'un appareil.
+            base = base.filter(valid_to__isnull=True)
         if m.role == PARTENAIRE and p.get('agent'):
             base = base.filter(agent__isnull=True) if p['agent'] == 'moi' else base.filter(agent_id=_uuid_ou_none(p['agent']))
         qs = avec_abonnement(avec_niveau_d_usage(base))
@@ -197,7 +202,10 @@ class EtablissementsView(APIView):
             qs = qs.filter(abonnement_statut=p['statut'])
         qs = trier(qs, request, self.tris, ('-valid_from',))
         gains = {}
-        for rangee in _ses_lignes(m).values('evaluation__attribution__organization_id', 'currency').annotate(
+        # ⚠ Les seules lignes d'ABONNEMENT : une vente de matériel n'a pas de
+        # rattachement, et ne dit pas ce qu'une boutique a rapporté.
+        abonnements = _ses_lignes(m).filter(origin=CommissionLine.Origin.SUBSCRIPTION)
+        for rangee in abonnements.values('evaluation__attribution__organization_id', 'currency').annotate(
             t=Sum('amount'),
         ):
             gains.setdefault(str(rangee['evaluation__attribution__organization_id']), []).append(
@@ -242,7 +250,7 @@ class CommissionsEspaceViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
         if m.role == PARTENAIRE and self.request.query_params.get('sens') == 'du':
             qs = CommissionLine.objects.filter(debtor_partner=m.partenaire)
         return qs.select_related(
-            'evaluation__attribution__organization', 'creditor_partner__user', 'creditor_agent__user',
+            *RELATIONS_ORIGINE, 'creditor_partner__user', 'creditor_agent__user',
         ).order_by('-created_at')
 
     def get_serializer_context(self):
@@ -322,7 +330,7 @@ class RelevesEspaceViewSet(ExportResponseMixin, mixins.ListModelMixin, viewsets.
             agent=m.agent if m.role != PARTENAIRE else None,
             devises=[r.currency for r in releves], mois=mois,
         )
-        lignes = lignes.select_related('evaluation__attribution__organization')
+        lignes = lignes.select_related(*RELATIONS_ORIGINE)
         titulaire = m.partenaire if m.role == PARTENAIRE else m.agent
         spec = documents.releve(
             titulaire=str(titulaire), mois=mois, releves=releves, lignes=lignes, versements=saisis,
@@ -519,6 +527,7 @@ class AgentsEspaceViewSet(
             partenaire=request.membre.partenaire, par=request.user, role=Role.PARTENAIRE,
             request=request, email=d['email'], first_name=d['first_name'], last_name=d['last_name'],
             phone=d.get('phone', ''), zone=d.get('zone', ''), rate=d['share'],
+            equipment_rate=d['equipment_share'],
             code=d.get('code', ''), versement=versement,
         )
         return Response(self._detail(agent, temporary_password=mot), status=status.HTTP_201_CREATED)
@@ -535,8 +544,11 @@ class AgentsEspaceViewSet(
         agent = self.get_object()
         corps = PartSerializer(data=request.data)
         corps.is_valid(raise_exception=True)
+        parts = corps.validated_data
+        demandees = {cible: parts[source] for source, cible in (('share', 'rate'), ('equipment_share', 'equipment_rate'))
+                     if source in parts}
         services.nouvelles_conditions_agent(
-            agent, rate=corps.validated_data['share'], par=request.user, role=Role.PARTENAIRE, request=request,
+            agent, **demandees, par=request.user, role=Role.PARTENAIRE, request=request,
         )
         return Response(self._detail(agent))
 

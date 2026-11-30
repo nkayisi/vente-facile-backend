@@ -18,9 +18,19 @@ from apps.core.exports import (
 from apps.core.report_params import month_label
 from apps.platform_admin.exports import IDENTITE_PLATEFORME, filtres_de_la_requete
 
+from .lectures import origine_de
 from .models import CommissionLine
 
 GENRES = dict(CommissionLine.Kind.choices)
+SOURCES = dict(CommissionLine.Origin.choices)
+
+
+def _detail_de_ligne(ligne) -> str:
+    """L'établissement d'un abonnement, ou « Matériel · VM-… · acheteur »."""
+    origine = origine_de(ligne)
+    if origine['sale'] is None:
+        return origine['label']
+    return f"Matériel · {origine['reference']} · {origine['label']}"
 
 
 def _synthese(rows, champ):
@@ -55,44 +65,58 @@ def _spec(*, title, columns, rows, champ, filters, tete, vide):
     )
 
 
-def _filtres(request):
+def _filtres(request, **en_plus):
     return filtres_de_la_requete(request, {
         'month': ('Mois', str),
         'currency': ('Devise', str),
+        **en_plus,
     })
 
 
+def _ligne_commission(l) -> dict:
+    origine = origine_de(l)
+    return {
+        'month': l.month,
+        'kind': GENRES.get(l.kind, l.kind),
+        'creditor': str(l.creditor_partner or l.creditor_agent),
+        'debtor': str(l.debtor_partner) if l.debtor_partner_id else 'Vente Facile',
+        'source': SOURCES.get(l.origin, l.origin),
+        # La boutique rattachée d'un abonnement, ou l'acheteur d'un appareil.
+        'organization': origine['label'],
+        # La référence du paiement, ou le numéro de la vente.
+        'reference': origine['reference'],
+        'currency': l.currency,
+        'payment_amount': l.payment_amount,
+        'rate': f'{l.rate} %',
+        'amount': l.amount,
+    }
+
+
 def commissions(request, queryset):
-    rows = [
-        {
-            'month': l.month,
-            'kind': GENRES.get(l.kind, l.kind),
-            'creditor': str(l.creditor_partner or l.creditor_agent),
-            'debtor': str(l.debtor_partner) if l.debtor_partner_id else 'Vente Facile',
-            'organization': l.evaluation.attribution.organization.name,
-            'reference': l.evaluation.reference,
-            'currency': l.currency,
-            'payment_amount': l.payment_amount,
-            'rate': f'{l.rate} %',
-            'amount': l.amount,
-        }
-        for l in queryset
-    ]
+    rows = [_ligne_commission(l) for l in queryset]
     return _spec(
         title='Commissions de parrainage',
         columns=[
             ReportColumn(key='month', header='Mois', kind=KIND_DATE, width=20),
             ReportColumn(key='kind', header='Genre', width=22),
+            ReportColumn(key='source', header='Source', width=16),
             ReportColumn(key='creditor', header='Créancier', width=36),
             ReportColumn(key='debtor', header='Débiteur', width=30),
-            ReportColumn(key='organization', header='Établissement', width=38),
+            ReportColumn(key='organization', header='Établissement ou acheteur', width=38),
             ReportColumn(key='reference', header='Paiement', width=32),
             ReportColumn(key='currency', header='Devise', width=14),
             ReportColumn(key='payment_amount', header='Payé', kind=KIND_MONEY, width=22),
             ReportColumn(key='rate', header='Taux', kind=KIND_TEXT, width=14),
             ReportColumn(key='amount', header='Commission', kind=KIND_MONEY, width=24),
         ],
-        rows=rows, champ='amount', filters=_filtres(request),
+        # ⚠ La source et la nature de la ligne filtrent l'écran : le document les nomme,
+        # sinon un export filtré sur le matériel se lirait comme toutes les commissions.
+        rows=rows, champ='amount',
+        filters=_filtres(
+            request,
+            origin=('Source', lambda v: SOURCES.get(v, v)),
+            kind=('Nature', lambda v: GENRES.get(v, v)),
+        ),
         tete=[('Lignes', str(len(rows)))],
         vide='Aucune commission ne correspond aux critères retenus.',
     )
@@ -163,7 +187,7 @@ def releve(*, titulaire: str, mois: date, releves, lignes, versements, annules, 
         ligne = {
             '_jour': timezone.localtime(l.created_at).date(),
             'mouvement': GENRES.get(l.kind, l.kind),
-            'detail': l.evaluation.attribution.organization.name,
+            'detail': _detail_de_ligne(l),
             'currency': l.currency,
             'amount': l.amount,
         }

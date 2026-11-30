@@ -26,6 +26,13 @@ Les décisions, telles qu'elles ont été arrêtées :
   partenaire garde alors toute sa commission ;
 - un nouveau taux vaut pour les paiements suivants : on prend les conditions
   en vigueur au paiement.
+
+Depuis le 2026-11-29, DEUX SOURCES, chacune avec son taux (et chacun facultatif) :
+les abonnements (`evaluer`, jugé au paiement) et la vente de matériel
+(`evaluer_vente`, jugée au JOUR DE LA VENTE). La chaîne est la même : la
+plateforme doit son taux au partenaire, le partenaire doit sa part à son agent,
+l'agent direct est payé par la plateforme. Un taux vide ne rapporte rien sur
+cette source ; une part d'agent vide laisse tout au partenaire.
 """
 from __future__ import annotations
 
@@ -35,7 +42,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 #: Monté à chaque changement de règle : une évaluation garde la version qui l'a
 #: produite, pour qu'on sache sous quelle règle une ligne a été calculée.
-REGLES_VERSION = 1
+REGLES_VERSION = 2
 
 CENT = Decimal('100')
 
@@ -47,6 +54,12 @@ class Issue:
     AGENT_INACTIF = 'agent_inactive'
     MONTANT_NUL = 'zero_amount'
     HORS_PERIODE = 'outside_period'
+    NON_ELIGIBLE = 'not_eligible'
+
+
+class Source:
+    ABONNEMENT = 'subscription'
+    MATERIEL = 'equipment'
 
 
 @dataclass(frozen=True)
@@ -59,12 +72,20 @@ class Paiement:
 
 @dataclass(frozen=True)
 class Conditions:
-    """Un taux et un contrat, en vigueur à partir de ``depuis``."""
+    """Deux taux et un contrat, en vigueur à partir de ``depuis``.
+
+    ⚠ ``taux_materiel`` est le DERNIER champ : les conditions se construisent
+    par position, et l'ajouter ailleurs décalerait le contrat.
+    """
 
     depuis: datetime
-    taux: Decimal
+    taux: Decimal | None
     debut: date | None = None
     fin: date | None = None
+    taux_materiel: Decimal | None = None
+
+    def taux_de(self, source: str) -> Decimal | None:
+        return self.taux_materiel if source == Source.MATERIEL else self.taux
 
 
 @dataclass(frozen=True)
@@ -94,6 +115,15 @@ class Periode:
 
     depuis: datetime
     jusqu_a: datetime | None = None
+    partenaire: Partenaire | None = None
+    agent: Agent | None = None
+
+
+@dataclass(frozen=True)
+class Vendeur:
+    """Qui a vendu un appareil : un partenaire seul, l'agent d'un partenaire
+    (les deux), ou un agent direct (l'agent seul)."""
+
     partenaire: Partenaire | None = None
     agent: Agent | None = None
 
@@ -173,14 +203,31 @@ def evaluer(paiement: Paiement, periode: Periode, *, fuseau: tzinfo) -> Verdict:
     jour = instant.astimezone(fuseau).date()
 
     if periode.partenaire is not None:
-        return _pour_un_partenaire(paiement, periode, jour)
+        return _pour_un_partenaire(paiement, periode.partenaire, periode.agent, jour, Source.ABONNEMENT)
     if periode.agent is not None:
-        return _pour_un_agent_direct(paiement, periode.agent, jour)
+        return _pour_un_agent_direct(paiement, periode.agent, jour, Source.ABONNEMENT)
     raise ValueError('Un rattachement désigne un partenaire ou un agent.')
 
 
-def _pour_un_partenaire(paiement: Paiement, periode: Periode, jour: date) -> Verdict:
-    partenaire = periode.partenaire
+def evaluer_vente(vente: Paiement, vendeur: Vendeur, *, fuseau: tzinfo) -> Verdict:
+    """Le verdict d'une vente de matériel, et les lignes qu'elle ouvre.
+
+    ``vente.paye_le`` est le JOUR DE LA VENTE (la déclaration, ou la date saisie
+    par l'admin), pas l'arrivée de l'argent : c'est le travail du vendeur qui
+    compte (décision du 2026-11-29). L'appelant n'évalue qu'une vente RÉGLÉE.
+    L'assiette est le total de la vente, le taux celui du matériel.
+    """
+    jour = vente.paye_le.astimezone(fuseau).date()
+    if vendeur.partenaire is not None:
+        return _pour_un_partenaire(vente, vendeur.partenaire, vendeur.agent, jour, Source.MATERIEL)
+    if vendeur.agent is not None:
+        return _pour_un_agent_direct(vente, vendeur.agent, jour, Source.MATERIEL)
+    raise ValueError('Une vente désigne un partenaire ou un agent.')
+
+
+def _pour_un_partenaire(
+    paiement: Paiement, partenaire: Partenaire, agent: Agent | None, jour: date, source: str,
+) -> Verdict:
     instant = paiement.paye_le
     if ferme_a(partenaire.fermetures, instant):
         return Verdict(Issue.PARTENAIRE_FERME)
@@ -188,8 +235,13 @@ def _pour_un_partenaire(paiement: Paiement, periode: Periode, jour: date) -> Ver
     conditions = conditions_a(partenaire.conditions, instant)
     if conditions is None or not dans_le_contrat(conditions, jour):
         return Verdict(Issue.HORS_CONTRAT)
+    taux = conditions.taux_de(source)
+    if taux is None:
+        # Le partenaire ne touche rien sur cette source, donc son agent non plus :
+        # la part de l'agent est une part de CE QUE le partenaire touche.
+        return Verdict(Issue.NON_ELIGIBLE)
 
-    part_partenaire = arrondir(paiement.montant * conditions.taux / CENT, paiement.decimales)
+    part_partenaire = arrondir(paiement.montant * taux / CENT, paiement.decimales)
     if part_partenaire <= 0:
         return Verdict(Issue.MONTANT_NUL)
 
@@ -198,34 +250,32 @@ def _pour_un_partenaire(paiement: Paiement, periode: Periode, jour: date) -> Ver
             debiteur=None,
             creancier=('partner', partenaire.id),
             assiette=paiement.montant,
-            taux=conditions.taux,
+            taux=taux,
             montant=part_partenaire,
         )
     ]
 
-    agent = periode.agent
     if agent is not None and agent_actif_a(agent, instant):
         conditions_agent = conditions_a(agent.conditions, instant)
-        if conditions_agent is not None:
+        part = conditions_agent.taux_de(source) if conditions_agent is not None else None
+        if part is not None:
             # ⚠ Sur le montant DÉJÀ ARRONDI du partenaire : c'est de cette somme
             # que le partenaire paie son agent, et sa marge doit tomber juste.
-            part_agent = arrondir(
-                part_partenaire * conditions_agent.taux / CENT, paiement.decimales,
-            )
+            part_agent = arrondir(part_partenaire * part / CENT, paiement.decimales)
             if part_agent > 0:
                 lignes.append(
                     Ligne(
                         debiteur=partenaire.id,
                         creancier=('agent', agent.id),
                         assiette=part_partenaire,
-                        taux=conditions_agent.taux,
+                        taux=part,
                         montant=part_agent,
                     )
                 )
     return Verdict(Issue.COMMISSIONNE, tuple(lignes))
 
 
-def _pour_un_agent_direct(paiement: Paiement, agent: Agent, jour: date) -> Verdict:
+def _pour_un_agent_direct(paiement: Paiement, agent: Agent, jour: date, source: str) -> Verdict:
     instant = paiement.paye_le
     if not agent_actif_a(agent, instant):
         return Verdict(Issue.AGENT_INACTIF)
@@ -233,8 +283,11 @@ def _pour_un_agent_direct(paiement: Paiement, agent: Agent, jour: date) -> Verdi
     conditions = conditions_a(agent.conditions, instant)
     if conditions is None or not dans_le_contrat(conditions, jour):
         return Verdict(Issue.HORS_CONTRAT)
+    taux = conditions.taux_de(source)
+    if taux is None:
+        return Verdict(Issue.NON_ELIGIBLE)
 
-    montant = arrondir(paiement.montant * conditions.taux / CENT, paiement.decimales)
+    montant = arrondir(paiement.montant * taux / CENT, paiement.decimales)
     if montant <= 0:
         return Verdict(Issue.MONTANT_NUL)
     return Verdict(
@@ -244,7 +297,7 @@ def _pour_un_agent_direct(paiement: Paiement, agent: Agent, jour: date) -> Verdi
                 debiteur=None,
                 creancier=('agent', agent.id),
                 assiette=paiement.montant,
-                taux=conditions.taux,
+                taux=taux,
                 montant=montant,
             ),
         ),

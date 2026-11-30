@@ -92,6 +92,12 @@ class RattachementRetroactifTests(_Base):
         self.assertIn(libre.name, noms)
         self.assertNotIn(self.org.name, noms)
 
+    def test_l_acheteur_d_un_appareil_se_choisit_aussi_parmi_les_rattaches(self):
+        # Le vendeur touche, pas le titulaire : l'acheteur peut être la boutique de n'importe qui.
+        self.rattacher(partenaire=self.partenaire)
+        reponse = self.en(self.support).get(f'{BASE}/etablissements-libres/', {'inclure_rattaches': 'true'})
+        self.assertIn(self.org.name, [o['name'] for o in reponse.data['results']])
+
     def test_la_fiche_dit_l_usage_sans_aucun_montant_de_vente(self):
         self.rattacher(partenaire=self.partenaire)
         reponse = self.en(self.support).get(f'{BASE}/rattachements/')

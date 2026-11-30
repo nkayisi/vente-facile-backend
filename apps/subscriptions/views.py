@@ -5,7 +5,6 @@ import logging
 import uuid
 from decimal import Decimal
 
-from django.conf import settings
 from rest_framework import viewsets, status
 from rest_framework.exceptions import ValidationError
 from rest_framework.decorators import action
@@ -35,6 +34,13 @@ from .moko_client import (
     is_payment_failed_v2,
     is_payment_pending_v2,
     MokoConfigurationError,
+    accuse_de_reception,
+    adresse_de_rappel,
+    corps_en_erreur,
+    lire_rappel,
+    montant_du_rappel,
+    normaliser_numero,
+    rappel_autorise,
 )
 from .moko_pending import enqueue_pending_payment, remove_pending_payment
 from apps.core.throttles import AnonParAdresse
@@ -52,31 +58,6 @@ class MokoCallbackThrottle(AnonParAdresse):
 logger = logging.getLogger(__name__)
 
 
-def _normalize_customer_number(raw: str) -> str:
-    return ''.join(c for c in (raw or '').strip() if c.isdigit())
-
-
-def _moko_body_is_error(data) -> bool:
-    if not isinstance(data, dict):
-        return True
-    return str(data.get('Status', '')).strip().lower() == 'error'
-
-
-def _moko_body_ack_success(data) -> bool:
-    if not isinstance(data, dict):
-        return False
-    return str(data.get('Status', '')).strip().lower() == 'success'
-
-
-def _moko_transaction_id(data) -> str:
-    if not isinstance(data, dict):
-        return ''
-    return str(
-        data.get('Transaction_id')
-        or data.get('transaction_id')
-        or data.get('PayDRC_Reference')
-        or ''
-    )
 
 
 class PublicPlanViewSet(viewsets.ReadOnlyModelViewSet):
@@ -405,19 +386,14 @@ class SubscriptionViewSet(viewsets.GenericViewSet):
 
         currency = plan.currency.code
         reference = f"vf_sub_{uuid.uuid4().hex[:20]}"
-        customer_number = _normalize_customer_number(data['customer_number'])
+        customer_number = normaliser_numero(data['customer_number'])
         if len(customer_number) < 9:
             return Response(
                 {'detail': 'Numéro de téléphone invalide.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        public_base = settings.PUBLIC_BACKEND_URL.rstrip('/')
-        callback_url = f"{public_base}/api/v1/subscriptions/moko/callback/"
-        callback_secret = getattr(settings, 'MOKO_CALLBACK_SECRET', '') or ''
-        if callback_secret:
-            from urllib.parse import urlencode as _urlencode
-            callback_url = f"{callback_url}?{_urlencode({'token': callback_secret})}"
+        callback_url = adresse_de_rappel('/api/v1/subscriptions/moko/callback/')
 
         metadata = {
             'plan_id': str(plan.id),
@@ -477,7 +453,7 @@ class SubscriptionViewSet(viewsets.GenericViewSet):
             )
 
         # Vérifier si erreur dans la réponse
-        if http_code >= 400 or _moko_body_is_error(moko_data):
+        if http_code >= 400 or corps_en_erreur(moko_data):
             msg = None
             if isinstance(moko_data, dict):
                 msg = (
@@ -523,7 +499,7 @@ class SubscriptionViewSet(viewsets.GenericViewSet):
                 'reference': reference,
                 'transaction_id': tx_id or None,
                 'subscription_activated': False,
-                'moko_ack_success': _moko_body_ack_success(moko_data),
+                'moko_ack_success': accuse_de_reception(moko_data),
                 'message': comment or 'Demande de paiement envoyée. Confirmez sur votre téléphone.',
             },
             status=status.HTTP_200_OK,
@@ -667,28 +643,8 @@ class SubscriptionViewSet(viewsets.GenericViewSet):
           subscription n'a pas été activée, on retraite le callback.
         """
         # 1) Auth via secret partagé (header prioritaire, query en fallback)
-        expected_secret = getattr(settings, 'MOKO_CALLBACK_SECRET', '') or ''
-        if expected_secret:
-            import hmac
-
-            auth_header = request.headers.get('Authorization', '') or ''
-            provided = ''
-            if auth_header.lower().startswith('bearer '):
-                provided = auth_header[7:].strip()
-            if not provided:
-                provided = request.headers.get('X-Webhook-Token', '') or ''
-            if not provided:
-                # Rétro-compat : query string (signaler comme deprecated)
-                provided = request.query_params.get('token', '') or ''
-                if provided:
-                    logger.warning(
-                        'MOKO callback: secret reçu en query string (deprecated). '
-                        'Migrer côté Moko vers Authorization: Bearer.'
-                    )
-
-            if not provided or not hmac.compare_digest(provided, expected_secret):
-                logger.warning('MOKO callback: invalid or missing secret')
-                return Response({'detail': 'forbidden'}, status=status.HTTP_403_FORBIDDEN)
+        if not rappel_autorise(request.headers, request.query_params):
+            return Response({'detail': 'forbidden'}, status=status.HTTP_403_FORBIDDEN)
 
         payload = request.data
         logger.info('MOKO callback received: %s', payload)
@@ -697,39 +653,8 @@ class SubscriptionViewSet(viewsets.GenericViewSet):
             return Response({'detail': 'Invalid payload'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Extraire la référence (format v2 ou legacy)
-        ref = None
-        moko_status = None
-        description = ''
-        callback_amount = None
-
-        # Format API v2: { "payment": { "reference": "...", "status": "...", "amount": ... } }
-        payment_data = payload.get('payment')
-        if isinstance(payment_data, dict):
-            ref = payment_data.get('reference')
-            moko_status = payment_data.get('status')
-            description = payment_data.get('description') or ''
-            if 'amount' in payment_data:
-                callback_amount = payment_data.get('amount')
-
-        # Format legacy: { "Reference": "...", "Trans_Status": "..." }
-        if not ref:
-            ref = payload.get('Reference') or payload.get('reference')
-        if not moko_status:
-            moko_status = (
-                payload.get('Trans_Status')
-                or payload.get('trans_status')
-                or payload.get('status')
-                or ''
-            )
-        if not description:
-            description = (
-                payload.get('Trans_Status_Description')
-                or payload.get('Status_Description')
-                or payload.get('description')
-                or ''
-            )
-        if callback_amount is None:
-            callback_amount = payload.get('amount') or payload.get('Amount')
+        lu = lire_rappel(payload)
+        ref, moko_status, description, callback_amount = lu.reference, lu.statut, lu.description, lu.montant
 
         if not ref:
             logger.warning('MOKO callback: no reference in payload')
@@ -747,17 +672,16 @@ class SubscriptionViewSet(viewsets.GenericViewSet):
 
         # 3) Vérification du montant (si présent dans la payload)
         if callback_amount is not None:
-            try:
-                cb_amt = Decimal(str(callback_amount))
-                if abs(cb_amt - payment.amount) > Decimal('0.01'):
-                    logger.warning(
-                        'MOKO callback: amount mismatch ref=%s expected=%s got=%s',
-                        ref, payment.amount, cb_amt,
-                    )
-                    return Response({'detail': 'amount mismatch'}, status=status.HTTP_400_BAD_REQUEST)
-            except (TypeError, ValueError):
+            cb_amt = montant_du_rappel(callback_amount)
+            if cb_amt is None:
                 logger.warning('MOKO callback: invalid amount in payload: %r', callback_amount)
                 return Response({'detail': 'invalid amount'}, status=status.HTTP_400_BAD_REQUEST)
+            if abs(cb_amt - payment.amount) > Decimal('0.01'):
+                logger.warning(
+                    'MOKO callback: amount mismatch ref=%s expected=%s got=%s',
+                    ref, payment.amount, cb_amt,
+                )
+                return Response({'detail': 'amount mismatch'}, status=status.HTTP_400_BAD_REQUEST)
 
         if payment.status != SubscriptionPayment.Status.PENDING:
             # Idempotence renforcée : si le payment est COMPLETED mais que la

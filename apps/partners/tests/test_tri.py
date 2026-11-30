@@ -39,7 +39,8 @@ class ContratDuTriTests(SimpleTestCase):
 
     def test_l_espace_ne_trie_jamais_sur_un_taux_ni_une_assiette(self):
         for cls in _listes():
-            if not cls.__module__.endswith('views_espace'):
+            # `views_espace` et `views_espace_materiel` : tout l'espace du réseau.
+            if not cls.__module__.split('.')[-1].startswith('views_espace'):
                 continue
             for cle, champs in cls.tris.items():
                 for champ in champs:

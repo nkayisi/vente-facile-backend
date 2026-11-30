@@ -44,6 +44,19 @@ class Acte:
     DEMANDE_ANNULEE = 'payout_request_cancel'
     DEMANDE_REGLEE = 'payout_request_settle'
     DEMANDE_REFUSEE = 'payout_request_refuse'
+    MATERIEL_CREE = 'equipment_item_create'
+    MATERIEL_MODIFIE = 'equipment_item_edit'
+    MATERIEL_PRIX = 'equipment_price_set'
+    STOCK_REMIS = 'equipment_stock_issue'
+    STOCK_REPRIS = 'equipment_stock_return'
+    STOCK_TRANSFERE = 'equipment_stock_transfer'
+    STOCK_AJUSTE = 'equipment_stock_adjust'
+    VENTE_DECLAREE = 'equipment_sale_declare'
+    VENTE_ENREGISTREE = 'equipment_sale_record'
+    VENTE_ENCAISSEE = 'equipment_sale_collect'
+    VENTE_ANNULEE = 'equipment_sale_cancel'
+    VENTE_ACHETEUR = 'equipment_sale_buyer'
+    PAIEMENT_MATERIEL = 'equipment_payment_initiate'
 
 
 def consigner(

@@ -114,18 +114,66 @@ def _email_libre(email: str) -> None:
         )
 
 
-def _verifier_conditions(taux, debut, fin, *, debut_requis: bool) -> None:
-    """Le taux, et le contrat d'un partenaire ou d'un agent direct.
+#: « Ne touchez pas à ce taux » : une clé ABSENTE d'une demande garde la valeur
+#: en vigueur, un ``None`` explicite la retire. Chaque changement crée une ligne
+#: de conditions COMPLÈTE : sans cette distinction, un formulaire ou un client
+#: qui n'envoie que le taux des abonnements effacerait le taux du matériel, sans
+#: un mot, et la commission du matériel s'arrêterait.
+GARDER = object()
 
-    Le DÉBUT est obligatoire ; la FIN ne l'est pas : sans elle, le contrat est à
-    durée indéterminée.
-    """
-    if taux is None or not (Decimal('0') < Decimal(taux) <= CENT):
+
+def _verifier_taux(taux) -> None:
+    if taux is not None and not (Decimal('0') < Decimal(taux) <= CENT):
         raise Refus('Le taux se donne en pourcentage, supérieur à 0 et au plus 100.', 'taux_invalide')
+
+
+def _verifier_conditions(taux, taux_materiel, debut, fin, *, debut_requis: bool, un_taux_requis: bool) -> None:
+    """Les deux taux, et le contrat d'un partenaire ou d'un agent direct.
+
+    Chaque taux est vide (rien sur cette source) ou dans ]0, 100] ; un partenaire
+    et un agent direct en ont au moins un. Le DÉBUT est obligatoire ; la FIN ne
+    l'est pas : sans elle, le contrat est à durée indéterminée.
+    """
+    _verifier_taux(taux)
+    _verifier_taux(taux_materiel)
+    if un_taux_requis and taux is None and taux_materiel is None:
+        raise Refus(
+            'Fixez au moins un taux : sur les abonnements, sur le matériel, ou les deux.', 'aucun_taux',
+        )
     if debut_requis and debut is None:
         raise Refus('La date de début du contrat est obligatoire.', 'contrat_incomplet')
     if debut is not None and fin is not None and fin < debut:
         raise Refus('La fin du contrat précède son début.', 'contrat_inverse')
+
+
+#: Le refus d'une part sans taux du partenaire, par champ de taux : (phrase, code).
+_SOURCES_DE_PART = {
+    'rate': (
+        "Vous ne touchez pas de commission sur les abonnements : vous ne pouvez pas en donner une part.",
+        'sans_taux_abonnement',
+    ),
+    'equipment_rate': (
+        "Vous ne touchez pas de commission sur le matériel : vous ne pouvez pas en donner une part.",
+        'sans_taux_materiel',
+    ),
+}
+
+
+def _part_permise(partenaire: Partner, part, *, source: str) -> None:
+    """Une part n'a de sens que si le partenaire touche sur CETTE source.
+
+    La part de l'agent est un pourcentage de ce que touche SON partenaire : sans
+    taux du partenaire sur la source, elle ne rapporterait rien, et l'afficher
+    laisserait croire le contraire à l'agent. Les deux sources suivent la même
+    règle : depuis que chacun des deux taux est facultatif, un partenaire peut
+    ne toucher que sur le matériel.
+    """
+    if part is None:
+        return
+    phrase, code = _SOURCES_DE_PART[source]
+    courantes = conditions_courantes(partenaire)
+    if courantes is None or getattr(courantes, source) is None:
+        raise Refus(phrase, code)
 
 
 def _partenaire_ouvert(partenaire: Partner) -> None:
@@ -138,11 +186,25 @@ def _agent_actif(agent: FieldAgent) -> None:
         raise Refus('Cet agent est désactivé : sa fiche ne change plus.', 'agent_desactive')
 
 
+def _texte_ou_rien(valeur):
+    return None if valeur is None else str(valeur)
+
+
+def _resoudre(valeur, actuelle):
+    """Une valeur demandée, ou celle en vigueur si la clé était absente."""
+    return actuelle if valeur is GARDER else valeur
+
+
+def _memes_taux(a, b) -> bool:
+    return (a is None and b is None) or (a is not None and b is not None and Decimal(a) == Decimal(b))
+
+
 def _instantane_conditions(conditions):
     if conditions is None:
         return None
     return {
-        'rate': str(conditions.rate),
+        'rate': _texte_ou_rien(conditions.rate),
+        'equipment_rate': _texte_ou_rien(conditions.equipment_rate),
         'contract_start': conditions.contract_start.isoformat() if conditions.contract_start else None,
         'contract_end': conditions.contract_end.isoformat() if conditions.contract_end else None,
     }
@@ -216,7 +278,7 @@ def poser_code(*, partenaire=None, agent=None, saisie='', par, role, request=Non
 @transaction.atomic
 def creer_partenaire(
     *, par, request=None, email, first_name, last_name, phone='', zone='', id_number='',
-    rate, contract_start, contract_end, code='', versement=None,
+    rate, contract_start, contract_end, code='', versement=None, equipment_rate=None,
 ):
     """Crée le compte, la fiche, le contrat et le code ; rend (partenaire, mot de passe).
 
@@ -224,7 +286,9 @@ def creer_partenaire(
     nulle part, journal compris.
     """
     _email_libre(email)
-    _verifier_conditions(rate, contract_start, contract_end, debut_requis=True)
+    _verifier_conditions(
+        rate, equipment_rate, contract_start, contract_end, debut_requis=True, un_taux_requis=True,
+    )
 
     compte, mot_de_passe = creer_compte_du_reseau(
         email=email, first_name=first_name, last_name=last_name, phone=phone,
@@ -233,7 +297,7 @@ def creer_partenaire(
         user=compte, zone=zone, id_number=id_number, created_by=par, **(versement or {}),
     )
     conditions = PartnerTerms.objects.create(
-        partner=partenaire, valid_from=timezone.now(), rate=rate,
+        partner=partenaire, valid_from=timezone.now(), rate=rate, equipment_rate=equipment_rate,
         contract_start=contract_start, contract_end=contract_end,
         reason='Contrat initial', recorded_by=par,
     )
@@ -275,20 +339,29 @@ def modifier_partenaire(partenaire: Partner, donnees: dict, *, par, request=None
 
 @transaction.atomic
 def nouvelles_conditions_partenaire(
-    partenaire: Partner, *, rate, contract_start, contract_end, motif='', par, request=None,
+    partenaire: Partner, *, rate=GARDER, equipment_rate=GARDER, contract_start, contract_end, motif='',
+    par, request=None,
 ) -> PartnerTerms:
-    """Un nouveau taux ou une prolongation, valable pour les paiements SUIVANTS."""
+    """De nouveaux taux ou une prolongation, valables pour les paiements SUIVANTS.
+
+    Un taux non transmis (``GARDER``) reste celui en vigueur.
+    """
     partenaire = Partner.objects.select_for_update().get(pk=partenaire.pk)
-    _verifier_conditions(rate, contract_start, contract_end, debut_requis=True)
     actuelles = conditions_courantes(partenaire)
+    rate = _resoudre(rate, actuelles.rate if actuelles else None)
+    equipment_rate = _resoudre(equipment_rate, actuelles.equipment_rate if actuelles else None)
+    _verifier_conditions(
+        rate, equipment_rate, contract_start, contract_end, debut_requis=True, un_taux_requis=True,
+    )
     if actuelles is not None and (
-        actuelles.rate == Decimal(rate)
+        _memes_taux(actuelles.rate, rate)
+        and _memes_taux(actuelles.equipment_rate, equipment_rate)
         and actuelles.contract_start == contract_start
         and actuelles.contract_end == contract_end
     ):
         return actuelles
     nouvelles = PartnerTerms.objects.create(
-        partner=partenaire, valid_from=timezone.now(), rate=rate,
+        partner=partenaire, valid_from=timezone.now(), rate=rate, equipment_rate=equipment_rate,
         contract_start=contract_start, contract_end=contract_end,
         reason=motif, recorded_by=par,
     )
@@ -377,17 +450,23 @@ def rouvrir_partenaire(partenaire: Partner, *, motif, par, request=None) -> Part
 def creer_agent(
     *, partenaire=None, par, role, request=None, email, first_name, last_name, phone='',
     zone='', rate, contract_start=None, contract_end=None, code='', versement=None,
+    equipment_rate=None,
 ):
-    """Un agent d'un partenaire (``rate`` = PART de sa commission) ou un agent
-    direct de la plateforme (``partenaire=None``, ``rate`` = % du paiement, et
-    début de contrat obligatoire ; sans fin, le contrat est à durée indéterminée)."""
+    """Un agent d'un partenaire (``rate`` / ``equipment_rate`` = PARTS de sa
+    commission) ou un agent direct de la plateforme (``partenaire=None``, taux =
+    % du paiement ou de la vente, et début de contrat obligatoire ; sans fin, le
+    contrat est à durée indéterminée)."""
     direct = partenaire is None
     if not direct:
         partenaire = Partner.objects.select_for_update().get(pk=partenaire.pk)
         _partenaire_ouvert(partenaire)
         contract_start = contract_end = None
+        _part_permise(partenaire, rate, source='rate')
+        _part_permise(partenaire, equipment_rate, source='equipment_rate')
     _email_libre(email)
-    _verifier_conditions(rate, contract_start, contract_end, debut_requis=direct)
+    _verifier_conditions(
+        rate, equipment_rate, contract_start, contract_end, debut_requis=direct, un_taux_requis=direct,
+    )
 
     compte, mot_de_passe = creer_compte_du_reseau(
         email=email, first_name=first_name, last_name=last_name, phone=phone,
@@ -396,7 +475,7 @@ def creer_agent(
         user=compte, partner=partenaire, zone=zone, created_by=par, **(versement or {}),
     )
     conditions = AgentTerms.objects.create(
-        agent=agent, valid_from=timezone.now(), rate=rate,
+        agent=agent, valid_from=timezone.now(), rate=rate, equipment_rate=equipment_rate,
         contract_start=contract_start, contract_end=contract_end,
         reason='Conditions initiales', recorded_by=par,
     )
@@ -443,23 +522,37 @@ def modifier_agent(agent: FieldAgent, donnees: dict, *, par, role, request=None)
 
 @transaction.atomic
 def nouvelles_conditions_agent(
-    agent: FieldAgent, *, rate, contract_start=None, contract_end=None, motif='', par, role,
-    request=None,
+    agent: FieldAgent, *, rate=GARDER, equipment_rate=GARDER, contract_start=None, contract_end=None,
+    motif='', par, role, request=None,
 ) -> AgentTerms:
-    agent = FieldAgent.objects.select_for_update().get(pk=agent.pk)
+    """De nouveaux taux (ou de nouvelles parts) ; un taux non transmis reste en vigueur."""
+    agent = FieldAgent.objects.select_for_update(of=('self',)).select_related('partner').get(pk=agent.pk)
     _agent_actif(agent)
     if not agent.is_direct:
         contract_start = contract_end = None
-    _verifier_conditions(rate, contract_start, contract_end, debut_requis=agent.is_direct)
     actuelles = conditions_courantes(agent)
+    rate = _resoudre(rate, actuelles.rate if actuelles else None)
+    equipment_rate = _resoudre(equipment_rate, actuelles.equipment_rate if actuelles else None)
+    if not agent.is_direct:
+        # Seule une part qui CHANGE se vérifie : celle qu'on garde a été acceptée
+        # quand le partenaire touchait encore sur cette source.
+        if actuelles is None or not _memes_taux(actuelles.rate, rate):
+            _part_permise(agent.partner, rate, source='rate')
+        if actuelles is None or not _memes_taux(actuelles.equipment_rate, equipment_rate):
+            _part_permise(agent.partner, equipment_rate, source='equipment_rate')
+    _verifier_conditions(
+        rate, equipment_rate, contract_start, contract_end,
+        debut_requis=agent.is_direct, un_taux_requis=agent.is_direct,
+    )
     if actuelles is not None and (
-        actuelles.rate == Decimal(rate)
+        _memes_taux(actuelles.rate, rate)
+        and _memes_taux(actuelles.equipment_rate, equipment_rate)
         and actuelles.contract_start == contract_start
         and actuelles.contract_end == contract_end
     ):
         return actuelles
     nouvelles = AgentTerms.objects.create(
-        agent=agent, valid_from=timezone.now(), rate=rate,
+        agent=agent, valid_from=timezone.now(), rate=rate, equipment_rate=equipment_rate,
         contract_start=contract_start, contract_end=contract_end,
         reason=motif, recorded_by=par,
     )

@@ -51,6 +51,9 @@ from .models import (
     Anomaly,
     Attribution,
     CommissionLine,
+    EquipmentHolding,
+    EquipmentPrice,
+    EquipmentSale,
     FieldAgent,
     Partner,
     PartnersSettings,
@@ -136,6 +139,23 @@ class Portee:
             return qs.filter(creditor_partner=self.partenaire)
         if self.agent is not None:
             return qs.filter(creditor_agent=self.agent)
+        return qs
+
+    def ventes(self):
+        """Les ventes de matériel du titulaire (celles de ses agents, pour un partenaire)."""
+        qs = EquipmentSale.objects.all()
+        if self.partenaire is not None:
+            return qs.filter(Q(seller_partner=self.partenaire) | Q(seller_agent__partner=self.partenaire))
+        if self.agent is not None:
+            return qs.filter(seller_agent=self.agent)
+        return qs
+
+    def stock_confie(self):
+        qs = EquipmentHolding.objects.filter(units__gt=0)
+        if self.partenaire is not None:
+            return qs.filter(Q(holder_partner=self.partenaire) | Q(holder_agent__partner=self.partenaire))
+        if self.agent is not None:
+            return qs.filter(holder_agent=self.agent)
         return qs
 
     def versements_recus(self):
@@ -316,6 +336,55 @@ def mesures_d_argent(qs, champ_date, periode, *, champ_montant='amount') -> dict
     return _replier_montants(_par_jour(qs, champ_date, periode, champ_montant=champ_montant), periode)
 
 
+def gains_par_source(portee: Portee, periode: periodes.Periode) -> dict:
+    """Les commissions gagnées, ventilées par SOURCE (abonnements, matériel).
+
+    ⚠ Le total ``earned`` / ``commissions`` reste la somme des deux sources, par
+    devise : ce sont les mêmes lignes, vues autrement.
+    """
+    return {
+        origine: _montants_lisibles(
+            mesures_d_argent(portee.gains().filter(origin=origine), 'created_at', periode)
+        )
+        for origine in CommissionLine.Origin.values
+    }
+
+
+#: Une vente déclarée et non réglée depuis plus de ce nombre de jours se signale.
+JOURS_SANS_REGLEMENT = 7
+
+
+def materiel(portee: Portee, periode: periodes.Periode) -> dict:
+    """Le matériel du titulaire : ventes réglées (par devise), ventes à régler,
+    appareils confiés et leur valeur au catalogue (par devise, jamais sommée).
+
+    ⚠ Ce sont SES ventes : l'agent en connaît le total, c'est le prix qu'il a
+    annoncé. Ni taux ni assiette ici.
+    """
+    ventes = portee.ventes()
+    reglees = ventes.filter(status=EquipmentSale.Status.CONFIRMED)
+    montants = mesures_d_argent(reglees, 'confirmed_at', periode, champ_montant='total')
+    debut, fin = _instant(periode.debut), _instant(periode.fin + timedelta(days=1))
+    limite = timezone.now() - timedelta(days=JOURS_SANS_REGLEMENT)
+    attente = ventes.filter(status=EquipmentSale.Status.AWAITING_PAYMENT).aggregate(
+        n=Count('id'), anciennes=Count('id', filter=Q(sold_at__lt=limite)),
+    )
+    detenus = dict(portee.stock_confie().values_list('item_id').annotate(u=Sum('units')).order_by())
+    valeur = defaultdict(Decimal)
+    for item_id, devise, montant in EquipmentPrice.objects.filter(item_id__in=detenus).values_list(
+        'item_id', 'currency', 'amount',
+    ):
+        valeur[devise] += montant * detenus[item_id]
+    return {
+        'sales_settled': _montants_lisibles(montants),
+        'sales_settled_count': reglees.filter(confirmed_at__gte=debut, confirmed_at__lt=fin).count(),
+        'awaiting_payment': attente['n'],
+        'awaiting_over_7_days': attente['anciennes'],
+        'units_held': sum(detenus.values()),
+        'stock_value': [{'currency': d, 'amount': str(v)} for d, v in sorted(valeur.items())],
+    }
+
+
 def entonnoir(portee: Portee) -> dict:
     """Les boutiques rattachées EN CE MOMENT, par statut de leur dernier abonnement."""
     ouverts = portee.rattachements().filter(valid_to__isnull=True)
@@ -463,9 +532,11 @@ def tableau_admin(periode: periodes.Periode, aujourdhui: date, *, partenaire=Non
         'kpis': boutiques['kpis'],
         'money': {
             'commissions': _montants_lisibles(gagne),
+            'commissions_by_origin': gains_par_source(portee, periode),
             'payouts': _montants_lisibles(verse),
             'collected': _montants_lisibles(encaisse),
         },
+        'equipment': materiel(portee, periode),
         'series': {
             'buckets': [s.isoformat() for s in periode.seaux],
             **boutiques['series'],
@@ -622,9 +693,11 @@ def tableau_partenaire(partenaire, periode: periodes.Periode, aujourdhui: date) 
         'kpis': boutiques['kpis'],
         'money': {
             'earned': _montants_lisibles(gagne),
+            'earned_by_origin': gains_par_source(portee, periode),
             'received': _montants_lisibles(recu),
             **propre['money_partner'],
         },
+        'equipment': materiel(portee, periode),
         'series': {
             'buckets': [s.isoformat() for s in periode.seaux],
             **boutiques['series'],
@@ -654,9 +727,11 @@ def tableau_agent(agent, periode: periodes.Periode) -> dict:
         'kpis': boutiques['kpis'],
         'money': {
             'earned': _montants_lisibles(gagne),
+            'earned_by_origin': gains_par_source(portee, periode),
             'received': _montants_lisibles(recu),
             'due_to_me': _dus_par_devise(portee.gains(), portee.versements_recus()),
         },
+        'equipment': materiel(portee, periode),
         'series': {
             'buckets': [s.isoformat() for s in periode.seaux],
             **boutiques['series'],

@@ -38,9 +38,10 @@ def balayer_paiements():
     if not actif():
         return None
     from .evaluation import balayer
+    from .evaluation_materiel import balayer as balayer_ventes
 
-    bilan = balayer()
-    if bilan['evalues'] or bilan['echecs']:
+    bilan = {**balayer(), **balayer_ventes()}
+    if bilan['evalues'] or bilan['echecs'] or bilan['ventes_evaluees'] or bilan['ventes_en_echec']:
         logger.info('Parrainage : %s.', bilan)
     return bilan
 
@@ -61,3 +62,17 @@ def evenements_du_jour():
     from .evenements import essais_qui_expirent
 
     return essais_qui_expirent()
+
+
+@shared_task(soft_time_limit=240, time_limit=300, ignore_result=True)
+def rapprocher_paiements_materiel():
+    """Interroge Moko pour les paiements de matériel en attente ou échoués, à leur
+    cadence : la troisième voie, quand ni le rappel ni la sonde n'ont tranché."""
+    if not actif():
+        return None
+    from .paiements_materiel import rapprocher
+
+    bilan = rapprocher()
+    if bilan['interroges']:
+        logger.info('Parrainage, matériel : %s.', bilan)
+    return bilan

@@ -61,6 +61,11 @@ TYPES_PIECE = {'application/pdf', 'image/jpeg', 'image/png'}
 TAILLE_PIECE = 5 * 1024 * 1024
 
 
+def _taux_demandes(donnees):
+    """Les taux que la demande NOMME : une clé absente garde le taux en vigueur."""
+    return {c: donnees[c] for c in ('rate', 'equipment_rate') if c in donnees}
+
+
 def _q(request):
     return (request.query_params.get('q') or '').strip()
 
@@ -174,7 +179,8 @@ class AdminPartnerViewSet(
         partenaire, mot = services.creer_partenaire(
             par=request.user, request=request, email=d['email'], first_name=d['first_name'],
             last_name=d['last_name'], phone=d['phone'], zone=d['zone'], id_number=d['id_number'],
-            rate=d['rate'], contract_start=d['contract_start'], contract_end=d['contract_end'],
+            rate=d['rate'], equipment_rate=d['equipment_rate'],
+            contract_start=d['contract_start'], contract_end=d['contract_end'],
             code=d['code'], versement=s.versement(),
         )
         self.action = 'retrieve'
@@ -196,7 +202,7 @@ class AdminPartnerViewSet(
         s = ConditionsSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         services.nouvelles_conditions_partenaire(
-            partenaire, rate=s.validated_data['rate'],
+            partenaire, **_taux_demandes(s.validated_data),
             contract_start=s.validated_data['contract_start'],
             contract_end=s.validated_data['contract_end'],
             motif=s.validated_data['reason'], par=request.user, request=request,
@@ -352,7 +358,7 @@ class AdminAgentViewSet(
         agent, mot = services.creer_agent(
             partenaire=None, par=request.user, role=Role.ADMIN, request=request,
             email=d['email'], first_name=d['first_name'], last_name=d['last_name'],
-            phone=d['phone'], zone=d['zone'], rate=d['rate'],
+            phone=d['phone'], zone=d['zone'], rate=d['rate'], equipment_rate=d['equipment_rate'],
             contract_start=d['contract_start'], contract_end=d['contract_end'],
             code=d['code'], versement=s.versement(),
         )
@@ -371,7 +377,7 @@ class AdminAgentViewSet(
         s = ConditionsSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         services.nouvelles_conditions_agent(
-            agent, rate=s.validated_data['rate'], contract_start=s.validated_data['contract_start'],
+            agent, **_taux_demandes(s.validated_data), contract_start=s.validated_data['contract_start'],
             contract_end=s.validated_data['contract_end'], motif=s.validated_data['reason'],
             par=request.user, role=Role.ADMIN, request=request,
         )

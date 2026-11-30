@@ -92,7 +92,7 @@ def _partie_partenaire(partenaire: Partner) -> regles.Partenaire:
     return regles.Partenaire(
         id=str(partenaire.pk),
         conditions=tuple(
-            regles.Conditions(t.valid_from, t.rate, t.contract_start, t.contract_end)
+            regles.Conditions(t.valid_from, t.rate, t.contract_start, t.contract_end, t.equipment_rate)
             for t in partenaire.terms.all()
         ),
         fermetures=tuple(
@@ -106,7 +106,7 @@ def _partie_agent(agent: FieldAgent) -> regles.Agent:
         id=str(agent.pk),
         cree_le=agent.created_at,
         conditions=tuple(
-            regles.Conditions(t.valid_from, t.rate, t.contract_start, t.contract_end)
+            regles.Conditions(t.valid_from, t.rate, t.contract_start, t.contract_end, t.equipment_rate)
             for t in agent.terms.all()
         ),
         desactive_le=agent.deactivated_at,

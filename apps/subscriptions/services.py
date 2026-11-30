@@ -1096,20 +1096,9 @@ class SubscriptionService:
         pourtant à voir à chaque passage. C'est précisément le règlement dont
         l'argent peut être en transit.
         """
-        due = Q(last_reconciled_at__isnull=True)
+        from .moko_client import filtre_de_cadence
 
-        for statut, paliers in cls.RECONCILE_CADENCE.items():
-            borne_haute = None  # âge minimal du palier, sous forme de date
-            for age_max, interval in paliers:
-                palier = Q(status=statut, last_reconciled_at__lte=now - interval)
-                if borne_haute is not None:
-                    palier &= Q(created_at__lte=borne_haute)
-                if age_max is not None:
-                    palier &= Q(created_at__gt=now - age_max)
-                    borne_haute = now - age_max
-                due |= palier
-
-        return due
+        return Q(last_reconciled_at__isnull=True) | filtre_de_cadence(cls.RECONCILE_CADENCE, now)
 
     @staticmethod
     def reconcile_moko_payments(max_age_days: int = 30, dry_run: bool = False,

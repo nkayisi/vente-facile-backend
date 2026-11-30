@@ -24,6 +24,40 @@ from django.utils import timezone
 from .models import CommissionLine, Payout
 
 
+#: Ce qu'il faut joindre pour lire l'origine d'une ligne sans une requête par ligne.
+RELATIONS_ORIGINE = ('evaluation__attribution__organization', 'equipment_sale__buyer_organization')
+
+
+def origine_de(ligne: CommissionLine) -> dict:
+    """D'où vient une ligne de commission : un abonnement ou une vente de matériel.
+
+    ⚠ LE SEUL LECTEUR. Une ligne de matériel n'a ni évaluation ni rattachement :
+    `ligne.evaluation.attribution` y lève. Tout écran, document ou export passe
+    par ici, et rend ``organization`` à ``None`` pour l'acheteur libre d'une vente.
+    """
+    if ligne.origin == CommissionLine.Origin.EQUIPMENT:
+        vente = ligne.equipment_sale
+        organisation = vente.buyer_organization
+        return {
+            'origin': CommissionLine.Origin.EQUIPMENT,
+            'organization': {'id': str(organisation.pk), 'name': organisation.name} if organisation else None,
+            'label': organisation.name if organisation else vente.buyer_name,
+            'reference': vente.number,
+            'paid_at': vente.confirmed_at,
+            'sale': {'id': str(vente.pk), 'number': vente.number},
+        }
+    evaluation = ligne.evaluation
+    organisation = evaluation.attribution.organization
+    return {
+        'origin': CommissionLine.Origin.SUBSCRIPTION,
+        'organization': {'id': str(organisation.pk), 'name': organisation.name},
+        'label': organisation.name,
+        'reference': evaluation.reference,
+        'paid_at': evaluation.paid_at,
+        'sale': None,
+    }
+
+
 def avec_niveau_d_usage(qs, champ_organisation='organization_id'):
     """Annote ``jours_actifs_30j`` et ``derniere_vente`` : une requête, servie
     par les index (organization, sale_date) des ventes."""

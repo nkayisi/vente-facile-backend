@@ -9,6 +9,7 @@ sont celles de l'administration, qui voit le plan et le statut, jamais les vente
 """
 from rest_framework import serializers
 
+from .lectures import origine_de
 from .models import Anomaly, Attribution, CommissionLine, MonthlyStatement, Payout, PayoutDetails
 
 
@@ -108,17 +109,46 @@ class CorrigerSerializer(serializers.Serializer):
         return attrs
 
 
-class CommissionSerializer(serializers.ModelSerializer):
+class OrigineMixin(serializers.Serializer):
+    """Les champs que l'origine d'une ligne décide (abonnement ou matériel)."""
+
+    organization = serializers.SerializerMethodField()
+    buyer = serializers.SerializerMethodField()
+    sale = serializers.SerializerMethodField()
+    payment_reference = serializers.SerializerMethodField()
+    paid_at = serializers.SerializerMethodField()
+
+    def _origine(self, obj):
+        cache = getattr(obj, '_origine_lue', None)
+        if cache is None:
+            cache = obj._origine_lue = origine_de(obj)
+        return cache
+
+    def get_organization(self, obj):
+        return self._origine(obj)['organization']
+
+    def get_buyer(self, obj):
+        return self._origine(obj)['label']
+
+    def get_sale(self, obj):
+        return self._origine(obj)['sale']
+
+    def get_payment_reference(self, obj):
+        return self._origine(obj)['reference']
+
+    def get_paid_at(self, obj):
+        instant = self._origine(obj)['paid_at']
+        return serializers.DateTimeField().to_representation(instant) if instant else None
+
+
+class CommissionSerializer(OrigineMixin, serializers.ModelSerializer):
     creditor = serializers.SerializerMethodField()
     debtor = serializers.SerializerMethodField()
-    organization = serializers.SerializerMethodField()
-    payment_reference = serializers.CharField(source='evaluation.reference', read_only=True)
-    paid_at = serializers.DateTimeField(source='evaluation.paid_at', read_only=True)
 
     class Meta:
         model = CommissionLine
         fields = [
-            'id', 'created_at', 'month', 'kind', 'creditor', 'debtor', 'organization',
+            'id', 'created_at', 'month', 'kind', 'origin', 'creditor', 'debtor', 'organization', 'buyer', 'sale',
             'payment_reference', 'paid_at', 'payment_amount', 'basis', 'rate', 'amount', 'currency',
         ]
 
@@ -127,10 +157,6 @@ class CommissionSerializer(serializers.ModelSerializer):
 
     def get_debtor(self, obj):
         return _personne(obj.debtor_partner)
-
-    def get_organization(self, obj):
-        o = obj.evaluation.attribution.organization
-        return {'id': str(o.pk), 'name': o.name}
 
 
 class PayoutSerializer(serializers.ModelSerializer):

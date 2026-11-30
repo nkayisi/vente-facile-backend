@@ -29,5 +29,8 @@ for modele in (
     models.CommissionLine, models.Payout, models.MonthlyStatement, models.PartnerEvent,
     models.JournalEntry, models.Anomaly, models.PartnersSettings,
     models.MonthlyObjective, models.Prospect, models.PayoutRequest,
+    models.EquipmentItem, models.EquipmentPrice, models.EquipmentHolding,
+    models.EquipmentStockMovement, models.EquipmentSale, models.EquipmentSaleLine,
+    models.EquipmentSequence, models.EquipmentPayment,
 ):
     admin.site.register(modele, LectureSeule)

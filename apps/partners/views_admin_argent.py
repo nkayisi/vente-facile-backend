@@ -20,7 +20,7 @@ from apps.organizations.models import Organization, OrganizationMembership
 
 from . import attributions, demandes, documents, versements
 from .journal import Acte, Role, consigner
-from .lectures import avec_abonnement, avec_niveau_d_usage, tableau_des_soldes
+from .lectures import RELATIONS_ORIGINE, avec_abonnement, avec_niveau_d_usage, tableau_des_soldes
 from .models import (
     Anomaly, Attribution, CommissionLine, FieldAgent, MonthlyStatement, Partner, Payout, PayoutRequest,
 )
@@ -168,7 +168,12 @@ class AdminAttributionViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, 
 
 class AdminEtablissementsLibresViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     """Les établissements qu'on peut rattacher : sans rattachement ouvert, et
-    dont le propriétaire n'est pas un compte du réseau."""
+    dont le propriétaire n'est pas un compte du réseau.
+
+    ``?inclure_rattaches=true`` garde aussi ceux qui ont un titulaire : c'est la
+    liste où l'on choisit l'ACHETEUR d'une vente de matériel, qui peut être la
+    boutique de n'importe qui (le vendeur touche, pas le titulaire).
+    """
 
     permission_classes = GARDES
     http_method_names = SANS_SUPPRESSION
@@ -182,7 +187,9 @@ class AdminEtablissementsLibresViewSet(mixins.ListModelMixin, viewsets.GenericVi
         reseau = OrganizationMembership.objects.filter(
             organization_id=OuterRef('pk'), role=OrganizationMembership.Role.OWNER,
         ).filter(Q(user__partner_profile__isnull=False) | Q(user__field_agent_profile__isnull=False))
-        qs = Organization.objects.filter(is_deleted=False).exclude(Exists(ouvert)).exclude(Exists(reseau))
+        qs = Organization.objects.filter(is_deleted=False).exclude(Exists(reseau))
+        if self.request.query_params.get('inclure_rattaches') != 'true':
+            qs = qs.exclude(Exists(ouvert))
         if _q(self.request):
             terme = _q(self.request)
             qs = qs.filter(Q(name__icontains=terme) | Q(phone__icontains=terme) | Q(email__icontains=terme))
@@ -209,8 +216,7 @@ class AdminCommissionViewSet(ExportableListMixin, mixins.ListModelMixin, viewset
 
     def get_queryset(self):
         qs = CommissionLine.objects.select_related(
-            'creditor_partner__user', 'creditor_agent__user', 'debtor_partner__user',
-            'evaluation__attribution__organization',
+            'creditor_partner__user', 'creditor_agent__user', 'debtor_partner__user', *RELATIONS_ORIGINE,
         ).order_by('-created_at')
         p = self.request.query_params
         if p.get('partner'):
@@ -224,8 +230,14 @@ class AdminCommissionViewSet(ExportableListMixin, mixins.ListModelMixin, viewset
             qs = qs.filter(currency=p['currency'].upper())
         if p.get('kind'):
             qs = qs.filter(kind=p['kind'])
+        if p.get('origin') in dict(CommissionLine.Origin.choices):
+            qs = qs.filter(origin=p['origin'])
         if p.get('organization'):
-            qs = qs.filter(evaluation__attribution__organization_id=_uuid_ou_none(p['organization']))
+            # La boutique rattachée d'un abonnement, ou l'acheteur d'un appareil.
+            oid = _uuid_ou_none(p['organization'])
+            qs = qs.filter(
+                Q(evaluation__attribution__organization_id=oid) | Q(equipment_sale__buyer_organization_id=oid)
+            )
         return qs
 
     def build_export_spec(self, request, queryset):

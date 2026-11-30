@@ -14,9 +14,14 @@ from apps.partners.permissions_espace import TOUS, MembreDuReseau
 from apps.platform_admin.permissions import HasPlatformPermission
 from apps.platform_admin.permissions_catalog import PLATFORM_PERMISSION_CATALOG
 
-#: Les seules vues du module ouvertes sans compte : elles répondent au
-#: formulaire d'inscription d'un vendeur qui n'a pas encore de compte.
+#: Les seules vues du module ouvertes SANS COMPTE. `ModuleActif` reste en tête
+#: de celles qui le portent : module éteint, elles n'existent pas.
+#: - `EtatView` : le formulaire d'inscription demande si le module est allumé
+#:   (la seule qui répond module éteint) ;
+#: - `VerificationCodeView` : le vendeur vérifie un code avant d'avoir un compte ;
+#: - `RappelMokoMaterielView` : l'opérateur Mobile Money rappelle, jeton exigé.
 PUBLIQUES = {'EtatView'}
+SANS_COMPTE = {'EtatView', 'VerificationCodeView', 'RappelMokoMaterielView'}
 
 
 def _vues_du_module():
@@ -66,6 +71,17 @@ class ContratTests(SimpleTestCase):
             if cls.__module__.split('.')[-1].startswith('views_admin') and HasPlatformPermission not in cls.permission_classes
         )
         self.assertEqual(sans, [])
+
+    def test_seules_les_vues_nommees_s_ouvrent_sans_compte(self):
+        """Une vue sans authentification ni membre du réseau ni administrateur
+        est une porte publique : elle doit être NOMMÉE ici."""
+        from rest_framework.permissions import IsAuthenticated
+
+        ouvertes = sorted(
+            cls.__name__ for cls in _vues_du_module()
+            if not ({IsAuthenticated, MembreDuReseau} & set(cls.permission_classes or []))
+        )
+        self.assertEqual(ouvertes, sorted(SANS_COMPTE))
 
     def test_le_module_eteint_passe_avant_toute_autre_garde(self):
         """404 pour tout le monde, jamais 401 ni 403 : la route n'existe pas."""

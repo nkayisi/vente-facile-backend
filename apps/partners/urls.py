@@ -2,6 +2,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from .views import EtatView, VerificationCodeView
+from .views_moko import RappelMokoMaterielView
 from .views_espace import (
     AgentsEspaceViewSet,
     ARelancerEspaceView,
@@ -31,6 +32,18 @@ from .views_admin_argent import (
     AdminStatementViewSet,
 )
 from .views_admin_pilotage import AdminARelancerViewSet, AdminObjectifViewSet, AdminTableauDeBordView
+from .views_admin_materiel import (
+    AdminArticleViewSet,
+    AdminMouvementViewSet,
+    AdminStockViewSet,
+    AdminVenteViewSet,
+)
+from .views_espace_materiel import (
+    CatalogueEspaceViewSet,
+    MouvementsEspaceViewSet,
+    StockEspaceViewSet,
+    VentesEspaceViewSet,
+)
 from .views_admin import (
     AdminAgentViewSet,
     AdminJournalViewSet,
@@ -54,6 +67,10 @@ admin.register('anomalies', AdminAnomalyViewSet, basename='admin-anomalie')
 admin.register('a-relancer', AdminARelancerViewSet, basename='admin-a-relancer')
 admin.register('objectifs', AdminObjectifViewSet, basename='admin-objectif')
 admin.register('demandes-versement', AdminDemandeVersementViewSet, basename='admin-demande-versement')
+admin.register('materiel/articles', AdminArticleViewSet, basename='admin-materiel-article')
+admin.register('materiel/stock', AdminStockViewSet, basename='admin-materiel-stock')
+admin.register('materiel/mouvements', AdminMouvementViewSet, basename='admin-materiel-mouvement')
+admin.register('materiel/ventes', AdminVenteViewSet, basename='admin-materiel-vente')
 
 espace = DefaultRouter()
 espace.include_root_view = False
@@ -65,10 +82,15 @@ espace.register('evenements', EvenementsEspaceViewSet, basename='espace-evenemen
 espace.register('objectifs', ObjectifsEspaceViewSet, basename='espace-objectif')
 espace.register('prospects', ProspectsEspaceViewSet, basename='espace-prospect')
 espace.register('demandes-versement', DemandesVersementEspaceViewSet, basename='espace-demande-versement')
+espace.register('materiel/catalogue', CatalogueEspaceViewSet, basename='espace-materiel-catalogue')
+espace.register('materiel/stock', StockEspaceViewSet, basename='espace-materiel-stock')
+espace.register('materiel/mouvements', MouvementsEspaceViewSet, basename='espace-materiel-mouvement')
+espace.register('materiel/ventes', VentesEspaceViewSet, basename='espace-materiel-vente')
 
 urlpatterns = [
     path('etat/', EtatView.as_view(), name='etat'),
     path('codes/<str:code>/verifier/', VerificationCodeView.as_view(), name='verifier-code'),
+    path('moko/rappel/', RappelMokoMaterielView.as_view(), name='moko-rappel'),
     path('admin/reglages/', AdminReglagesView.as_view(), name='admin-reglages'),
     path('admin/soldes/', AdminSoldesView.as_view(), name='admin-soldes'),
     path('admin/tableau-de-bord/', AdminTableauDeBordView.as_view(), name='admin-tableau-de-bord'),

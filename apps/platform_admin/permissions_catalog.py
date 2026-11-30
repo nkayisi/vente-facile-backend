@@ -64,5 +64,10 @@ PLATFORM_PERMISSION_CATALOG = frozenset(
         "partners.view",
         "partners.manage",
         "partner_payouts.create",
+        # Le matériel vendu par le réseau : le catalogue, ses prix et le stock
+        # confié ; puis l'encaissement et l'annulation d'une vente. Réservés au
+        # super-administrateur, qui peut les accorder à un compte du support.
+        "equipment.manage",
+        "equipment_sales.record",
     }
 )

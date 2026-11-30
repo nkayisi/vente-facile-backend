@@ -82,9 +82,19 @@ def _versement(obj):
     )}
 
 
+def Taux(**kw):
+    """Un taux facultatif : vide, la source ne rapporte rien."""
+    return serializers.DecimalField(max_digits=5, decimal_places=2, allow_null=True, **kw)
+
+
+def _taux(valeur):
+    return None if valeur is None else str(valeur)
+
+
 class ConditionsLecture(serializers.Serializer):
     valid_from = serializers.DateTimeField()
-    rate = serializers.DecimalField(max_digits=5, decimal_places=2)
+    rate = Taux()
+    equipment_rate = Taux()
     contract_start = serializers.DateField(allow_null=True)
     contract_end = serializers.DateField(allow_null=True)
     reason = serializers.CharField()
@@ -109,6 +119,7 @@ class PartnerListSerializer(serializers.ModelSerializer):
     phone = serializers.CharField(source='user.phone')
     code = serializers.SerializerMethodField()
     rate = serializers.SerializerMethodField()
+    equipment_rate = serializers.SerializerMethodField()
     contract_start = serializers.SerializerMethodField()
     contract_end = serializers.SerializerMethodField()
     contract_ended = serializers.SerializerMethodField()
@@ -119,7 +130,7 @@ class PartnerListSerializer(serializers.ModelSerializer):
     class Meta:
         model = Partner
         fields = [
-            'id', 'name', 'email', 'phone', 'zone', 'code', 'rate', 'contract_start',
+            'id', 'name', 'email', 'phone', 'zone', 'code', 'rate', 'equipment_rate', 'contract_start',
             'contract_end', 'contract_ended', 'is_open', 'closed_at', 'agents_count', 'shops_count',
             'created_at',
         ]
@@ -132,7 +143,11 @@ class PartnerListSerializer(serializers.ModelSerializer):
 
     def get_rate(self, obj):
         c = self._conditions(obj)
-        return str(c.rate) if c else None
+        return _taux(c.rate) if c else None
+
+    def get_equipment_rate(self, obj):
+        c = self._conditions(obj)
+        return _taux(c.equipment_rate) if c else None
 
     def get_contract_start(self, obj):
         c = self._conditions(obj)
@@ -156,6 +171,7 @@ class AgentBrefSerializer(serializers.ModelSerializer):
     phone = serializers.CharField(source='user.phone')
     code = serializers.SerializerMethodField()
     rate = serializers.SerializerMethodField()
+    equipment_rate = serializers.SerializerMethodField()
     is_active = serializers.BooleanField(read_only=True)
     is_direct = serializers.BooleanField(read_only=True)
     partner_id = serializers.UUIDField(read_only=True)
@@ -165,7 +181,7 @@ class AgentBrefSerializer(serializers.ModelSerializer):
     class Meta:
         model = FieldAgent
         fields = [
-            'id', 'name', 'email', 'phone', 'zone', 'code', 'rate', 'is_active', 'is_direct',
+            'id', 'name', 'email', 'phone', 'zone', 'code', 'rate', 'equipment_rate', 'is_active', 'is_direct',
             'partner_id', 'partner_name', 'deactivated_at', 'suspended_with_partner', 'shops_count',
             'created_at',
         ]
@@ -175,7 +191,11 @@ class AgentBrefSerializer(serializers.ModelSerializer):
 
     def get_rate(self, obj):
         c = conditions_lues(obj)
-        return str(c.rate) if c else None
+        return _taux(c.rate) if c else None
+
+    def get_equipment_rate(self, obj):
+        c = conditions_lues(obj)
+        return _taux(c.equipment_rate) if c else None
 
     def get_partner_name(self, obj):
         return obj.partner.user.full_name if obj.partner_id else None
@@ -232,7 +252,10 @@ class _CreationCompte(VersementMixin):
     last_name = serializers.CharField(max_length=150)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True, default='')
     zone = serializers.CharField(max_length=200, required=False, allow_blank=True, default='')
-    rate = serializers.DecimalField(max_digits=5, decimal_places=2)
+    #: Les deux taux, chacun facultatif : vide, rien sur cette source. Le
+    #: service exige au moins l'un des deux (`aucun_taux`).
+    rate = Taux(required=False, default=None)
+    equipment_rate = Taux(required=False, default=None)
     code = serializers.CharField(max_length=40, required=False, allow_blank=True, default='')
 
     def validate(self, attrs):
@@ -275,7 +298,11 @@ class AgentUpdateSerializer(_ModificationFiche):
 
 
 class ConditionsSerializer(serializers.Serializer):
-    rate = serializers.DecimalField(max_digits=5, decimal_places=2)
+    #: ⚠ Sans défaut : une clé ABSENTE reste hors de `validated_data`, et le
+    #: service garde alors le taux en vigueur (`services.GARDER`). Un ``null``
+    #: explicite retire le taux.
+    rate = Taux(required=False)
+    equipment_rate = Taux(required=False)
     contract_start = JourFacultatif()
     contract_end = JourFacultatif()
     reason = serializers.CharField(max_length=1000, required=False, allow_blank=True, default='')

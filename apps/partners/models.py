@@ -18,6 +18,7 @@ ne leur ajoute aucun accesseur. Seuls les comptes (`User`) reçoivent
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
+from django.db.models.functions import Lower
 
 from apps.core.models import TimeStampedModel, UUIDModel
 
@@ -25,6 +26,11 @@ from .stockage import stockage_prive
 
 TAUX = {'max_digits': 5, 'decimal_places': 2}
 MONTANT = {'max_digits': 14, 'decimal_places': 2}
+
+
+def _taux_borne(champ):
+    """Un taux est vide (aucune commission sur cette source) ou dans ]0, 100]."""
+    return Q(**{f'{champ}__isnull': True}) | (Q(**{f'{champ}__gt': 0}) & Q(**{f'{champ}__lte': 100}))
 
 
 def _un_seul_creancier():
@@ -97,7 +103,12 @@ class Partner(UUIDModel, TimeStampedModel, PayoutDetails):
 
 
 class PartnerTerms(UUIDModel, TimeStampedModel):
-    """Le taux et le contrat d'un partenaire, à partir de ``valid_from``.
+    """Les taux et le contrat d'un partenaire, à partir de ``valid_from``.
+
+    DEUX TAUX, CHACUN FACULTATIF (décision du 2026-11-29) : ``rate`` sur les
+    abonnements des boutiques qu'il amène (le nom est resté, c'est le taux
+    d'origine), ``equipment_rate`` sur le matériel qu'il vend ou que vendent ses
+    agents. Un taux vide : rien sur cette source. Il en faut au moins un.
 
     ⚠ JAMAIS ANTIDATÉ : un nouveau taux, ou une prolongation, vaut pour les
     paiements SUIVANTS. Antidater ferait recalculer des commissions déjà dues,
@@ -110,7 +121,8 @@ class PartnerTerms(UUIDModel, TimeStampedModel):
 
     partner = models.ForeignKey(Partner, on_delete=models.PROTECT, related_name='terms')
     valid_from = models.DateTimeField()
-    rate = models.DecimalField(**TAUX)
+    rate = models.DecimalField(**TAUX, null=True, blank=True)
+    equipment_rate = models.DecimalField(**TAUX, null=True, blank=True)
     contract_start = models.DateField()
     contract_end = models.DateField(null=True, blank=True)
     reason = models.TextField(blank=True)
@@ -123,8 +135,13 @@ class PartnerTerms(UUIDModel, TimeStampedModel):
         ordering = ['partner', 'valid_from']
         constraints = [
             models.UniqueConstraint(fields=['partner', 'valid_from'], name='partners_terms_unique_debut'),
+            models.CheckConstraint(condition=_taux_borne('rate'), name='partners_terms_taux_borne'),
             models.CheckConstraint(
-                condition=Q(rate__gt=0) & Q(rate__lte=100), name='partners_terms_taux_borne',
+                condition=_taux_borne('equipment_rate'), name='partners_terms_taux_materiel_borne',
+            ),
+            models.CheckConstraint(
+                condition=Q(rate__isnull=False) | Q(equipment_rate__isnull=False),
+                name='partners_terms_un_taux_au_moins',
             ),
             models.CheckConstraint(
                 condition=Q(contract_end__isnull=True) | Q(contract_end__gte=models.F('contract_start')),
@@ -220,12 +237,19 @@ class FieldAgent(UUIDModel, TimeStampedModel, PayoutDetails):
 
 
 class AgentTerms(UUIDModel, TimeStampedModel):
-    """Le taux d'un agent : une PART de la commission de son partenaire, ou un
-    pourcentage du paiement pour un agent direct (avec ses dates de contrat)."""
+    """Les taux d'un agent : une PART de la commission de son partenaire, ou un
+    pourcentage du paiement pour un agent direct (avec ses dates de contrat).
+
+    Deux taux, chacun facultatif : ``rate`` sur les abonnements, ``equipment_rate``
+    sur le matériel. ⚠ La règle « au moins un » vit dans le SERVICE : un agent
+    direct en exige un, l'agent d'un partenaire peut n'avoir aucune part (son
+    partenaire garde alors tout), et la base ne sait pas lequel des deux il est.
+    """
 
     agent = models.ForeignKey(FieldAgent, on_delete=models.PROTECT, related_name='terms')
     valid_from = models.DateTimeField()
-    rate = models.DecimalField(**TAUX)
+    rate = models.DecimalField(**TAUX, null=True, blank=True)
+    equipment_rate = models.DecimalField(**TAUX, null=True, blank=True)
     contract_start = models.DateField(null=True, blank=True)
     contract_end = models.DateField(null=True, blank=True)
     reason = models.TextField(blank=True)
@@ -238,8 +262,9 @@ class AgentTerms(UUIDModel, TimeStampedModel):
         ordering = ['agent', 'valid_from']
         constraints = [
             models.UniqueConstraint(fields=['agent', 'valid_from'], name='partners_aterms_unique_debut'),
+            models.CheckConstraint(condition=_taux_borne('rate'), name='partners_aterms_taux_borne'),
             models.CheckConstraint(
-                condition=Q(rate__gt=0) & Q(rate__lte=100), name='partners_aterms_taux_borne',
+                condition=_taux_borne('equipment_rate'), name='partners_aterms_taux_materiel_borne',
             ),
             models.CheckConstraint(
                 condition=(
@@ -384,6 +409,7 @@ class PaymentEvaluation(UUIDModel, TimeStampedModel):
         PARTNER_INACTIVE = 'partner_inactive', 'Partenaire fermé'
         AGENT_INACTIVE = 'agent_inactive', 'Agent désactivé'
         ZERO_AMOUNT = 'zero_amount', 'Montant nul'
+        NOT_ELIGIBLE = 'not_eligible', 'Aucun taux sur cette source'
 
     payment = models.ForeignKey(
         'subscriptions.SubscriptionPayment', on_delete=models.PROTECT, related_name='+',
@@ -410,14 +436,30 @@ class PaymentEvaluation(UUIDModel, TimeStampedModel):
 
 
 class CommissionLine(UUIDModel, TimeStampedModel):
-    """Une somme due, d'un débiteur à un créancier, dans la devise du paiement."""
+    """Une somme due, d'un débiteur à un créancier, dans la devise du paiement.
+
+    DEUX ORIGINES (``origin``) : un abonnement payé (la ligne porte son
+    `PaymentEvaluation`) ou une vente de matériel réglée (elle porte la vente).
+    ⚠ Le champ s'appelle ``origin`` et surtout pas ``source`` : `Attribution`
+    porte déjà un ``source``, qui dit comment une boutique a été rattachée.
+    """
 
     class Kind(models.TextChoices):
         NORMAL = 'normal', 'Commission'
         CATCH_UP = 'catch_up', 'Rattrapage'
         REVERSAL = 'reversal', 'Contrepassation'
 
-    evaluation = models.ForeignKey(PaymentEvaluation, on_delete=models.PROTECT, related_name='lines')
+    class Origin(models.TextChoices):
+        SUBSCRIPTION = 'subscription', 'Abonnement'
+        EQUIPMENT = 'equipment', 'Matériel'
+
+    origin = models.CharField(max_length=20, choices=Origin.choices, default=Origin.SUBSCRIPTION)
+    evaluation = models.ForeignKey(
+        PaymentEvaluation, on_delete=models.PROTECT, null=True, blank=True, related_name='lines',
+    )
+    equipment_sale = models.ForeignKey(
+        'EquipmentSale', on_delete=models.PROTECT, null=True, blank=True, related_name='commission_lines',
+    )
     #: ``None`` : la plateforme doit.
     debtor_partner = models.ForeignKey(
         Partner, on_delete=models.PROTECT, null=True, blank=True, related_name='lines_owed',
@@ -450,6 +492,25 @@ class CommissionLine(UUIDModel, TimeStampedModel):
             models.CheckConstraint(
                 condition=Q(kind='reversal', amount__lt=0) | (~Q(kind='reversal') & Q(amount__gt=0)),
                 name='partners_ligne_signe',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(origin='subscription', evaluation__isnull=False, equipment_sale__isnull=True)
+                    | Q(origin='equipment', evaluation__isnull=True, equipment_sale__isnull=False)
+                ),
+                name='partners_ligne_origine',
+            ),
+            # L'idempotence d'une vente : une ligne par créancier, hors
+            # contrepassation (une vente annulée garde la ligne ET sa contrepartie).
+            models.UniqueConstraint(
+                fields=['equipment_sale', 'creditor_partner'],
+                condition=Q(equipment_sale__isnull=False, creditor_partner__isnull=False) & ~Q(kind='reversal'),
+                name='partners_ligne_vente_unique_partenaire',
+            ),
+            models.UniqueConstraint(
+                fields=['equipment_sale', 'creditor_agent'],
+                condition=Q(equipment_sale__isnull=False, creditor_agent__isnull=False) & ~Q(kind='reversal'),
+                name='partners_ligne_vente_unique_agent',
             ),
         ]
 
@@ -702,6 +763,9 @@ class PartnerEvent(UUIDModel, TimeStampedModel):
         PAYOUT_RECEIVED = 'payout_received', 'Versement reçu'
         PAYOUT_REQUESTED = 'payout_requested', 'Versement demandé'
         PAYOUT_REFUSED = 'payout_refused', 'Demande de versement refusée'
+        STOCK_RECEIVED = 'stock_received', 'Matériel reçu'
+        EQUIPMENT_SALE_SETTLED = 'equipment_sale_settled', 'Vente de matériel réglée'
+        EQUIPMENT_PAYMENT_FAILED = 'equipment_payment_failed', 'Paiement Mobile Money échoué'
 
     recipient = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
     kind = models.CharField(max_length=30, choices=Kind.choices)
@@ -754,6 +818,9 @@ class Anomaly(UUIDModel, TimeStampedModel):
         ATTRIBUTION_FAILED = 'attribution_failed', 'Rattachement impossible'
         EVALUATION_FAILED = 'evaluation_failed', 'Évaluation impossible'
         PAYMENT_NO_LONGER_COMPLETED = 'payment_no_longer_completed', "Paiement qui n'est plus encaissé"
+        EQUIPMENT_DOUBLE_PAYMENT = 'equipment_double_payment', 'Vente de matériel payée deux fois'
+        EQUIPMENT_PAYMENT_MISMATCH = 'equipment_payment_mismatch', 'Paiement de matériel différent de la vente'
+        EQUIPMENT_EVALUATION_FAILED = 'equipment_evaluation_failed', 'Commission de matériel impossible'
 
     kind = models.CharField(max_length=40, choices=Kind.choices)
     payload = models.JSONField(default=dict, blank=True)
@@ -766,6 +833,348 @@ class Anomaly(UUIDModel, TimeStampedModel):
 
     class Meta:
         ordering = ['-created_at']
+
+
+# =============================================================================
+# MATÉRIEL : catalogue, stock confié, ventes (décisions du 2026-11-29)
+# =============================================================================
+
+#: Les devises du catalogue : celles que Moko accepte. Un prix par devise, sans
+#: conversion : une vente a UNE devise, et seuls les articles qui ont un prix
+#: dans cette devise s'y proposent.
+DEVISES_MATERIEL = (('USD', 'Dollar américain'), ('CDF', 'Franc congolais'))
+
+#: Les opérateurs Mobile Money que Moko prélève pour une vente de matériel. Une
+#: seule liste : le sérialiseur la propose, le service la vérifie.
+OPERATEURS_MOBILE_MONEY = ('airtel', 'orange', 'mpesa', 'africell')
+
+
+def _un_seul_detenteur():
+    return (
+        Q(holder_partner__isnull=False, holder_agent__isnull=True)
+        | Q(holder_partner__isnull=True, holder_agent__isnull=False)
+    )
+
+
+class EquipmentItem(UUIDModel, TimeStampedModel):
+    """Un article du catalogue de Vente Facile. JAMAIS supprimé : retiré
+    (``is_active``), il garde ses ventes et son stock lisibles."""
+
+    class Kind(models.TextChoices):
+        TERMINAL = 'terminal', 'Terminal POS'
+        PRINTER = 'printer', 'Imprimante Bluetooth'
+        OTHER = 'other', 'Autre'
+
+    name = models.CharField(max_length=150)
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    description = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+
+    class Meta:
+        verbose_name = 'article de matériel'
+        ordering = ['name']
+        constraints = [
+            models.UniqueConstraint(Lower('name'), name='partners_materiel_nom_unique'),
+        ]
+
+    def __str__(self):
+        return self.name
+
+
+class EquipmentPrice(UUIDModel, TimeStampedModel):
+    """Le prix d'un article dans une devise. Un changement vaut pour les ventes
+    SUIVANTES : chaque ligne de vente fige le prix du jour."""
+
+    item = models.ForeignKey(EquipmentItem, on_delete=models.PROTECT, related_name='prices')
+    currency = models.CharField(max_length=3, choices=DEVISES_MATERIEL)
+    amount = models.DecimalField(**MONTANT)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+
+    class Meta:
+        ordering = ['item', 'currency']
+        constraints = [
+            models.UniqueConstraint(fields=['item', 'currency'], name='partners_prix_unique_devise'),
+            models.CheckConstraint(condition=Q(amount__gt=0), name='partners_prix_positif'),
+        ]
+
+
+class EquipmentHolding(UUIDModel, TimeStampedModel):
+    """Ce qu'un partenaire ou un agent DÉTIENT d'un article, à l'instant.
+
+    ⚠ C'EST LA BASE QUI REFUSE UN STOCK NÉGATIF (CHECK ``units >= 0``). Le solde
+    se tient dans la MÊME transaction que chaque mouvement du grand livre
+    (`EquipmentStockMovement`) : il ne s'écrit jamais ailleurs que dans
+    `stock.mouvementer`.
+    """
+
+    item = models.ForeignKey(EquipmentItem, on_delete=models.PROTECT, related_name='holdings')
+    holder_partner = models.ForeignKey(
+        Partner, on_delete=models.PROTECT, null=True, blank=True, related_name='equipment_holdings',
+    )
+    holder_agent = models.ForeignKey(
+        FieldAgent, on_delete=models.PROTECT, null=True, blank=True, related_name='equipment_holdings',
+    )
+    units = models.IntegerField(default=0)
+
+    class Meta:
+        ordering = ['item__name']
+        constraints = [
+            models.CheckConstraint(condition=_un_seul_detenteur(), name='partners_detention_un_detenteur'),
+            models.CheckConstraint(condition=Q(units__gte=0), name='partners_detention_jamais_negative'),
+            models.UniqueConstraint(
+                fields=['holder_partner', 'item'], condition=Q(holder_partner__isnull=False),
+                name='partners_detention_unique_partenaire',
+            ),
+            models.UniqueConstraint(
+                fields=['holder_agent', 'item'], condition=Q(holder_agent__isnull=False),
+                name='partners_detention_unique_agent',
+            ),
+        ]
+
+
+class EquipmentStockMovement(UUIDModel, TimeStampedModel):
+    """Le grand livre du stock confié : ce qui entre chez un détenteur (positif)
+    ou en sort (négatif). Jamais modifié, jamais supprimé.
+
+    ⚠ La vente SORT le stock DÈS SA DÉCLARATION (``sale``), et une vente non
+    réglée annulée le REND (``sale_cancel``) : la confirmation d'un paiement, qui
+    ne refuse jamais l'argent, n'a ainsi jamais à toucher au stock.
+    """
+
+    class Kind(models.TextChoices):
+        ISSUE = 'issue', "Remis par l'administration"
+        RETURN = 'return', "Repris par l'administration"
+        TRANSFER = 'transfer', 'Transfert entre un partenaire et son agent'
+        SALE = 'sale', 'Vendu'
+        SALE_CANCEL = 'sale_cancel', 'Vente annulée'
+        ADJUSTMENT = 'adjustment', 'Ajustement'
+
+    item = models.ForeignKey(EquipmentItem, on_delete=models.PROTECT, related_name='movements')
+    holder_partner = models.ForeignKey(
+        Partner, on_delete=models.PROTECT, null=True, blank=True, related_name='equipment_movements',
+    )
+    holder_agent = models.ForeignKey(
+        FieldAgent, on_delete=models.PROTECT, null=True, blank=True, related_name='equipment_movements',
+    )
+    #: Signé : ce que le détenteur reçoit (+) ou ce qui le quitte (-).
+    units = models.IntegerField()
+    #: Ce que le détenteur détient APRÈS ce mouvement, pour relire l'historique.
+    balance_after = models.IntegerField()
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    #: Les deux lignes d'un transfert partagent ce numéro.
+    group_id = models.UUIDField(null=True, blank=True)
+    sale = models.ForeignKey(
+        'EquipmentSale', on_delete=models.PROTECT, null=True, blank=True, related_name='stock_movements',
+    )
+    reason = models.TextField(blank=True)
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    recorded_by_role = models.CharField(max_length=20)
+    #: Enregistré par l'administration POUR LE COMPTE d'un partenaire (fermé, ou
+    #: dont l'agent est désactivé).
+    on_behalf = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.CheckConstraint(condition=_un_seul_detenteur(), name='partners_mouvement_un_detenteur'),
+            models.CheckConstraint(condition=~Q(units=0), name='partners_mouvement_non_nul'),
+            models.CheckConstraint(condition=Q(balance_after__gte=0), name='partners_mouvement_solde_positif'),
+        ]
+        indexes = [
+            models.Index(fields=['holder_partner', 'created_at'], name='partners_mvt_partenaire'),
+            models.Index(fields=['holder_agent', 'created_at'], name='partners_mvt_agent'),
+        ]
+
+
+def _un_seul_vendeur():
+    return (
+        Q(seller_partner__isnull=False, seller_agent__isnull=True)
+        | Q(seller_partner__isnull=True, seller_agent__isnull=False)
+    )
+
+
+class EquipmentSale(UUIDModel, TimeStampedModel):
+    """Une vente de matériel par un partenaire ou un agent.
+
+    Le VENDEUR touche la commission, quelle que soit la boutique acheteuse. La
+    vente se JUGE au jour où elle a été faite (``sold_at``) mais ne rapporte
+    qu'une fois RÉGLÉE (``confirmed_at``) : en espèces remises à
+    l'administration, ou par Mobile Money depuis l'espace.
+
+    ⚠ ``buyer_organization``, et surtout pas ``organization`` : un champ de ce
+    nom rangerait la vente parmi les données d'un ÉTABLISSEMENT, que la remise à
+    zéro d'un essai efface. La vente appartient à la plateforme.
+    """
+
+    class Status(models.TextChoices):
+        AWAITING_PAYMENT = 'awaiting_payment', 'À régler'
+        CONFIRMED = 'confirmed', 'Réglée'
+        CANCELLED = 'cancelled', 'Annulée'
+
+    class Channel(models.TextChoices):
+        ADMIN_CASH = 'admin_cash', "Espèces remises à l'administration"
+        MOBILE_MONEY = 'mobile_money', 'Mobile Money'
+
+    number = models.CharField(max_length=20, unique=True)
+    seller_partner = models.ForeignKey(
+        Partner, on_delete=models.PROTECT, null=True, blank=True, related_name='equipment_sales',
+    )
+    seller_agent = models.ForeignKey(
+        FieldAgent, on_delete=models.PROTECT, null=True, blank=True, related_name='equipment_sales',
+    )
+    buyer_organization = models.ForeignKey(
+        'organizations.Organization', on_delete=models.PROTECT, null=True, blank=True, related_name='+',
+    )
+    buyer_name = models.CharField(max_length=255, blank=True)
+    buyer_phone = models.CharField(max_length=30, blank=True)
+    currency = models.CharField(max_length=3, choices=DEVISES_MATERIEL)
+    decimals = models.PositiveSmallIntegerField()
+    total = models.DecimalField(**MONTANT)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.AWAITING_PAYMENT)
+    channel = models.CharField(max_length=20, choices=Channel.choices, blank=True)
+    #: L'instant JUGÉ : la déclaration (posée par le serveur), ou la date de
+    #: vente saisie par l'admin pour un enregistrement direct.
+    sold_at = models.DateTimeField()
+    declared_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    declared_by_role = models.CharField(max_length=20)
+    #: L'argent reçu : sans lui, aucune commission.
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    cash_reference = models.CharField(max_length=100, blank=True)
+    note = models.TextField(blank=True)
+    outcome = models.CharField(max_length=30, choices=PaymentEvaluation.Outcome.choices, blank=True)
+    rules_version = models.PositiveSmallIntegerField(null=True, blank=True)
+    evaluated_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancelled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    cancelled_by_role = models.CharField(max_length=20, blank=True)
+    cancel_reason = models.TextField(blank=True)
+
+    class Meta:
+        verbose_name = 'vente de matériel'
+        ordering = ['-sold_at']
+        indexes = [models.Index(fields=['status', 'sold_at'], name='partners_vente_statut')]
+        constraints = [
+            models.CheckConstraint(condition=_un_seul_vendeur(), name='partners_vente_un_vendeur'),
+            models.CheckConstraint(condition=Q(total__gt=0), name='partners_vente_positive'),
+            models.CheckConstraint(
+                condition=Q(buyer_organization__isnull=False) | ~Q(buyer_name=''),
+                name='partners_vente_un_acheteur',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status='awaiting_payment', confirmed_at__isnull=True, cancelled_at__isnull=True, channel='')
+                    | Q(status='confirmed', confirmed_at__isnull=False, cancelled_at__isnull=True) & ~Q(channel='')
+                    | Q(status='cancelled', cancelled_at__isnull=False)
+                ),
+                name='partners_vente_etat_coherent',
+            ),
+        ]
+
+    def __str__(self):
+        return self.number
+
+    @property
+    def vendeur(self):
+        return self.seller_partner if self.seller_partner_id else self.seller_agent
+
+
+class EquipmentSaleLine(UUIDModel):
+    """Un article d'une vente, au prix FIGÉ ce jour-là."""
+
+    sale = models.ForeignKey(EquipmentSale, on_delete=models.PROTECT, related_name='lines')
+    item = models.ForeignKey(EquipmentItem, on_delete=models.PROTECT, related_name='sale_lines')
+    units = models.PositiveIntegerField()
+    unit_price = models.DecimalField(**MONTANT)
+    line_total = models.DecimalField(**MONTANT)
+
+    class Meta:
+        ordering = ['item__name']
+        constraints = [
+            models.UniqueConstraint(fields=['sale', 'item'], name='partners_ligne_vente_un_article'),
+            models.CheckConstraint(condition=Q(units__gt=0), name='partners_ligne_vente_positive'),
+        ]
+
+
+class EquipmentPayment(UUIDModel, TimeStampedModel):
+    """Une tentative de paiement Mobile Money d'une vente de matériel.
+
+    ⚠ Une seule tentative EN ATTENTE par vente (contrainte en base) : deux
+    demandes simultanées feraient payer le vendeur deux fois.
+
+    ⚠ La référence porte le préfixe ``vf_mat_`` : le rappel des abonnements
+    l'ignore, et c'est le rappel du module qui la traite. Aucune file Redis
+    partagée avec les abonnements, dont le sondeur supprime toute référence
+    qu'il ne connaît pas.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'En attente'
+        COMPLETED = 'completed', 'Encaissé'
+        FAILED = 'failed', 'Échoué'
+
+    sale = models.ForeignKey(EquipmentSale, on_delete=models.PROTECT, related_name='payments')
+    reference = models.CharField(max_length=64, unique=True)
+    amount = models.DecimalField(**MONTANT)
+    currency = models.CharField(max_length=3, choices=DEVISES_MATERIEL)
+    operator = models.CharField(max_length=20)
+    customer_number = models.CharField(max_length=20)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    initiated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    initiated_by_role = models.CharField(max_length=20)
+    external_id = models.CharField(max_length=255, blank=True)
+    external_transaction_id = models.CharField(max_length=255, blank=True)
+    failure_reason = models.TextField(blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    last_reconciled_at = models.DateTimeField(null=True, blank=True)
+    reconcile_attempts = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        verbose_name = 'paiement de matériel'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['status', 'last_reconciled_at'], name='partners_paiement_mat_rapproch'),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['sale'], condition=Q(status='pending'), name='partners_paiement_mat_un_en_attente',
+            ),
+            models.CheckConstraint(condition=Q(amount__gt=0), name='partners_paiement_mat_positif'),
+            models.CheckConstraint(
+                condition=Q(status='completed', paid_at__isnull=False) | ~Q(status='completed'),
+                name='partners_paiement_mat_date',
+            ),
+        ]
+
+    def __str__(self):
+        return self.reference
+
+
+class EquipmentSequence(models.Model):
+    """Le compteur des numéros de vente, par année du jour de Kinshasa.
+
+    ⚠ Pas `apps.core.numbering` : son compteur appartient à une organisation
+    (clé en cascade, effacée par la remise à zéro d'un essai) et prend l'année
+    UTC. Une vente de matériel appartient à la plateforme.
+    """
+
+    year = models.PositiveSmallIntegerField(unique=True)
+    last_value = models.PositiveIntegerField(default=0)
 
 
 class PartnersSettings(models.Model):

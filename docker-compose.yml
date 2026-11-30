@@ -84,6 +84,10 @@ services:
     volumes:
       - ./media:/app/media
       - ./staticfiles:/app/staticfiles
+      # Les pièces d'identité des partenaires (`PARTNERS_PRIVATE_ROOT`), HORS de
+      # `/media/` qui est public. Sans ce volume, elles disparaissent au premier
+      # redéploiement : le dossier d'un conteneur ne survit pas à son image.
+      - ./prive:/app/prive
     depends_on:
       db:
         condition: service_healthy

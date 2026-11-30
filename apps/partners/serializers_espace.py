@@ -18,24 +18,18 @@ from apps.users.inscription import DEVISE_REQUISE, TELEPHONE_REQUIS
 from .models import CommissionLine, FieldAgent, MonthlyStatement, PartnerEvent, Payout, PayoutDetails, Prospect
 from .permissions_espace import PARTENAIRE
 from .serializers_admin import VersementMixin
-from .serializers_argent import _creancier, _personne
+from .serializers_argent import OrigineMixin, _creancier, _personne
 
 
-class CommissionEspaceSerializer(serializers.ModelSerializer):
-    organization = serializers.SerializerMethodField()
+class CommissionEspaceSerializer(OrigineMixin, serializers.ModelSerializer):
     creditor = serializers.SerializerMethodField()
-    paid_at = serializers.DateTimeField(source='evaluation.paid_at', read_only=True)
 
     class Meta:
         model = CommissionLine
         fields = [
-            'id', 'created_at', 'month', 'kind', 'organization', 'creditor', 'paid_at',
-            'payment_amount', 'basis', 'rate', 'amount', 'currency',
+            'id', 'created_at', 'month', 'kind', 'origin', 'organization', 'buyer', 'sale', 'creditor',
+            'paid_at', 'payment_amount', 'basis', 'rate', 'amount', 'currency',
         ]
-
-    def get_organization(self, obj):
-        o = obj.evaluation.attribution.organization
-        return {'id': str(o.pk), 'name': o.name}
 
     def get_creditor(self, obj):
         return _creancier(obj)
@@ -124,13 +118,15 @@ class AgentDuPartenaireSerializer(serializers.ModelSerializer):
     phone = serializers.CharField(source='user.phone', read_only=True)
     code = serializers.SerializerMethodField()
     share = serializers.SerializerMethodField()
+    equipment_share = serializers.SerializerMethodField()
     is_active = serializers.SerializerMethodField()
     shops_count = serializers.IntegerField(source='boutiques_count', read_only=True, default=0)
 
     class Meta:
         model = FieldAgent
         fields = [
-            'id', 'name', 'first_name', 'last_name', 'email', 'phone', 'zone', 'code', 'share', 'is_active',
+            'id', 'name', 'first_name', 'last_name', 'email', 'phone', 'zone', 'code', 'share',
+            'equipment_share', 'is_active',
             'shops_count', 'created_at',
             'deactivated_at', 'payout_method', 'mm_number', 'mm_operator', 'bank_name', 'bank_account',
             'account_holder',
@@ -149,7 +145,13 @@ class AgentDuPartenaireSerializer(serializers.ModelSerializer):
         from .services import conditions_lues
 
         conditions = conditions_lues(obj)
-        return str(conditions.rate) if conditions else None
+        return None if conditions is None or conditions.rate is None else str(conditions.rate)
+
+    def get_equipment_share(self, obj):
+        from .services import conditions_lues
+
+        conditions = conditions_lues(obj)
+        return None if conditions is None or conditions.equipment_rate is None else str(conditions.equipment_rate)
 
     def get_is_active(self, obj):
         return obj.is_active
@@ -161,7 +163,12 @@ class AgentEspaceCreateSerializer(VersementMixin):
     last_name = serializers.CharField(max_length=150)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
     zone = serializers.CharField(max_length=200, required=False, allow_blank=True)
-    share = serializers.DecimalField(max_digits=5, decimal_places=2)
+    #: Les deux parts, chacune facultative : vide, l'agent ne touche rien sur
+    #: cette source et le partenaire garde tout.
+    share = serializers.DecimalField(max_digits=5, decimal_places=2, required=False, allow_null=True, default=None)
+    equipment_share = serializers.DecimalField(
+        max_digits=5, decimal_places=2, required=False, allow_null=True, default=None,
+    )
     code = serializers.CharField(max_length=20, required=False, allow_blank=True)
 
     def validate(self, attrs):
@@ -179,7 +186,11 @@ class AgentEspaceUpdateSerializer(VersementMixin):
 
 
 class PartSerializer(serializers.Serializer):
-    share = serializers.DecimalField(max_digits=5, decimal_places=2)
+    """⚠ Sans défaut : une part ABSENTE reste en vigueur (`services.GARDER`),
+    un ``null`` explicite la retire."""
+
+    share = serializers.DecimalField(max_digits=5, decimal_places=2, required=False, allow_null=True)
+    equipment_share = serializers.DecimalField(max_digits=5, decimal_places=2, required=False, allow_null=True)
 
 
 class CodeEspaceSerializer(serializers.Serializer):
