@@ -159,6 +159,17 @@ class FeuilleDApprovisionnementTests(_AppMasseSetup):
         feuille = build_supply_sheet(self.org, self.warehouse, scope='low')
         self.assertEqual({x['sku'] for x in feuille['lines']}, {'SOD-01'})
 
+    def test_la_RECHERCHE_vaut_aussi_sous_le_seuil(self):
+        """Elle était ignorée : la feuille montrait tout ce qui est sous le seuil."""
+        cola = self._article('Cola', 'COL-01', self.sodas)
+        self._stock(cola, 2)
+        tous = build_supply_sheet(self.org, self.warehouse, scope='low')
+        self.assertEqual({x['sku'] for x in tous['lines']}, {'SOD-01', 'COL-01'})
+        par_nom = build_supply_sheet(self.org, self.warehouse, scope='low', search='cola')
+        self.assertEqual([x['sku'] for x in par_nom['lines']], ['COL-01'])
+        par_code = build_supply_sheet(self.org, self.warehouse, scope='low', search='sod-')
+        self.assertEqual([x['sku'] for x in par_code['lines']], ['SOD-01'])
+
     def test_une_feuille_TRONQUEE_le_DIT(self):
         """
         ⚠ Tronquer en SILENCE ferait croire la livraison saisie en entier.

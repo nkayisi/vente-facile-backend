@@ -318,6 +318,11 @@ class PaymentMethodViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
 # SALE VIEWSET
 # =============================================================================
 
+def _argent(montant) -> str:
+    """Un montant agrégé, au centime, en chaîne : `None` (rien à sommer) vaut zéro."""
+    return str((montant or Decimal('0')).quantize(Decimal('0.01')))
+
+
 class SaleViewSet(
     WarehouseScopedQuerysetMixin,
     TenantViewSetMixin,
@@ -373,6 +378,8 @@ class SaleViewSet(
         'cancel': 'sales.cancel',
         'today': 'sales.view',
         'stats': 'sales.view',
+        # Le résumé d'une liste se lit comme la liste.
+        'pending_summary': 'sales.view',
         # Marquer un reçu imprimé est la CONSÉQUENCE d'une impression, donc de
         # la lecture d'une vente. `frontend/actions/sales.actions.ts` l'appelle
         # depuis le POS et depuis le détail de vente ; l'action n'était pas
@@ -473,7 +480,7 @@ class SaleViewSet(
         # refaisait ce préchargement à chaque tranche.
         if self.action in ('list', 'export', 'today'):
             queryset = queryset.annotate(_items_count=Count('items'))
-        elif self.action == 'stats':
+        elif self.action in ('stats', 'pending_summary'):
             # Des agrégats seulement : rien à précharger, et l'annotation du
             # nombre d'articles joindrait les lignes, ce qui multiplierait
             # chaque total par le nombre d'articles de sa vente.
@@ -653,6 +660,53 @@ class SaleViewSet(
         
         return Response(SaleDetailSerializer(sale).data)
 
+    @action(detail=False, methods=['get'], url_path='pending-summary')
+    def pending_summary(self, request):
+        """
+        Le résumé de la liste filtrée : nombres et montants, PAR DEVISE.
+
+        ┌──────────────────────────────────────────────────────────────────┐
+        │ LES RELEVÉS D'UNE LISTE PAGINÉE SE CALCULENT AU SERVEUR.          │
+        │                                                                  │
+        │ « Paiements en attente » chargeait 200 ventes par statut et      │
+        │ sommait dans le navigateur : au-delà, des factures dues étaient   │
+        │ introuvables et « Total à recevoir » était faux, sans un mot.     │
+        │ Même `filter_queryset` que la liste (statuts, recherche,         │
+        │ périmètre) : le résumé ne peut pas porter sur un autre ensemble.  │
+        └──────────────────────────────────────────────────────────────────┘
+
+        ⚠ Jamais de somme entre devises : une ligne par devise de facture.
+        ⚠ Chaque regroupement finit par son PROPRE `order_by` : le tri par
+        défaut (`-sale_date`) entrerait sinon dans le GROUP BY et rendrait une
+        ligne par vente au lieu d'une par devise (mesuré : le test tombe dès
+        qu'aucun tri ne le protège). Le `.order_by()` de tête n'en est que la
+        ceinture.
+        """
+        ventes = self.filter_queryset(self.get_queryset()).order_by()
+
+        par_devise = [
+            {
+                'currency': ligne['currency'],
+                'count': ligne['count'],
+                'amount_due': _argent(ligne['amount_due']),
+                'amount_paid': _argent(ligne['amount_paid']),
+            }
+            for ligne in ventes.values('currency').annotate(
+                count=Count('id'),
+                amount_due=Sum('amount_due'),
+                amount_paid=Sum('amount_paid'),
+            ).order_by('currency')
+        ]
+        par_statut = {
+            ligne['status']: ligne['count']
+            for ligne in ventes.values('status').annotate(count=Count('id')).order_by('status')
+        }
+        return Response({
+            'count': sum(par_statut.values()),
+            'by_status': par_statut,
+            'by_currency': par_devise,
+        })
+
     @action(detail=False, methods=['get'])
     def stats(self, request):
         """
@@ -688,9 +742,6 @@ class SaleViewSet(
             status='completed', **date_filter,
         )
 
-        def argent(montant) -> str:
-            return str((montant or Decimal('0')).quantize(Decimal('0.01')))
-
         stats = sales.aggregate(
             total_sales=primary_sum('total'),
             total_tax=primary_sum('tax_amount'),
@@ -703,7 +754,7 @@ class SaleViewSet(
         by_payment = [
             {
                 'payment_method__name': ligne['payment_method__name'],
-                'total': argent(ligne['total']),
+                'total': _argent(ligne['total']),
                 'count': ligne['count'],
             }
             for ligne in Payment.objects.filter(
@@ -714,7 +765,7 @@ class SaleViewSet(
             )
         ]
         by_type = [
-            {'sale_type': ligne['sale_type'], 'total': argent(ligne['total']), 'count': ligne['count']}
+            {'sale_type': ligne['sale_type'], 'total': _argent(ligne['total']), 'count': ligne['count']}
             for ligne in sales.order_by().values('sale_type').annotate(
                 total=primary_sum('total'), count=Count('id'),
             )
@@ -722,11 +773,11 @@ class SaleViewSet(
 
         return Response({
             'summary': {
-                'total_sales': argent(stats['total_sales']),
-                'total_tax': argent(stats['total_tax']),
-                'total_discount': argent(stats['total_discount']),
+                'total_sales': _argent(stats['total_sales']),
+                'total_tax': _argent(stats['total_tax']),
+                'total_discount': _argent(stats['total_discount']),
                 'count': count,
-                'average': argent(average),
+                'average': _argent(average),
             },
             'by_payment_method': by_payment,
             'by_type': by_type,

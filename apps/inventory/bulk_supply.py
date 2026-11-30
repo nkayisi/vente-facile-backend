@@ -116,6 +116,18 @@ def _articles_du_perimetre(organization, warehouse, *, scope, categories, produc
 
         lignes = lignes_proposees(organization, warehouse)
         produits = [ligne['product'] for ligne in lignes]
+        if search:
+            # ⚠ LA RECHERCHE VAUT AUSSI ICI. Ignorée, elle s'affichait dans
+            #   l'en-tête de la feuille pendant que la feuille montrait TOUT ce
+            #   qui est sous le seuil : le magasinier cherchait un article et
+            #   en recevait trois cents. Même critère que les autres périmètres.
+            terme = search.casefold()
+            produits = [
+                p for p in produits
+                if terme in (p.name or '').casefold()
+                or terme in (p.sku or '').casefold()
+                or terme in (p.barcode or '').casefold()
+            ]
     else:
         qs = Product.objects.filter(
             organization=organization,

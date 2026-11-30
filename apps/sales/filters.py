@@ -25,11 +25,18 @@ import django_filters
 from .models import Quotation, RegisterSession, Sale, SaleReturn
 
 
+class _StatutsFilter(django_filters.BaseInFilter, django_filters.CharFilter):
+    """`?status_in=pending,partially_paid` : plusieurs statuts en une requête."""
+
+
 class SaleFilter(django_filters.FilterSet):
     """Filtres de la liste des ventes."""
 
     warehouse = django_filters.UUIDFilter(field_name='warehouse_id')
     user = django_filters.UUIDFilter(field_name='sold_by_id')
+    # Les règlements en attente lisent DEUX statuts. Deux listes paginées à
+    # part ne se fusionnent pas en une seule pagination ni en un seul total.
+    status_in = _StatutsFilter(field_name='status', lookup_expr='in')
 
     class Meta:
         model = Sale
