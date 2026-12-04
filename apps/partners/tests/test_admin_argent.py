@@ -109,7 +109,10 @@ class RattachementRetroactifTests(_Base):
 class CorrectionTests(_Base):
     def test_corriger_contrepasse_dans_le_mois_courant_et_reevalue(self):
         attribution = self.rattacher(partenaire=self.partenaire)
-        paiement = self.paiement(montant='100', paye_le=il_y_a(3))
+        # ⚠ PAYÉ MAINTENANT, pas « il y a trois jours » : les trois premiers
+        #   jours d'un mois, ce paiement tombait au mois PRÉCÉDENT et sortait
+        #   en rattrapage (`catch_up`), et le test échouait sans rien de cassé.
+        paiement = self.paiement(montant='100', paye_le=timezone.now())
         evaluation.evaluer_paiement(paiement.pk)
         precedent = mois_de(il_y_a(40))
         MonthlyStatement.objects.create(
