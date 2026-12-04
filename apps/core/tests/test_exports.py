@@ -26,6 +26,11 @@ from apps.core.exports import (
     organization_identity,
     render_report,
     render_report_pdf,
+    STYLE_DETAIL,
+    STYLE_SECTION,
+    STYLE_TOTAL,
+    libelle_de_sous_ligne,
+    _largeurs_pdf,
 )
 from apps.organizations.models import Organization
 from apps.settings.models import Currency
@@ -608,3 +613,210 @@ class DeviseDeChaqueLigneTests(TestCase):
             return len(requetes)
 
         self.assertEqual(compter(2), compter(40))
+
+
+
+def _textes_pdf(pdf_bytes: bytes) -> str:
+    """
+    Le texte tracé dans un PDF reportlab, flux par flux.
+
+    Aucune bibliothèque d'extraction n'est installée dans le conteneur : on
+    décode les flux comme `_abscisses` le fait, et on lit les chaînes des
+    opérateurs de texte. Suffisant pour des chiffres, des virgules et des mots.
+    """
+    import base64
+    import re
+    import zlib
+
+    morceaux = []
+    for match in re.finditer(rb'stream\r?\n', pdf_bytes):
+        brut = pdf_bytes[match.end():pdf_bytes.find(b'endstream', match.end())].strip()
+        for decoder in (
+            lambda b: zlib.decompress(base64.a85decode(b, adobe=True)),
+            zlib.decompress,
+        ):
+            try:
+                texte = decoder(brut).decode('latin-1')
+            except Exception:
+                continue
+            morceaux.extend(re.findall(r'\(((?:\\.|[^\\)])*)\)', texte))
+            break
+    return '\n'.join(morceaux)
+
+
+class _DocumentParDevise(TestCase):
+    def setUp(self):
+        Currency.objects.update_or_create(
+            code='CDF',
+            defaults={'name': 'Franc congolais', 'symbol': 'FC', 'decimal_places': 0},
+        )
+        Currency.objects.update_or_create(
+            code='USD',
+            defaults={'name': 'Dollar', 'symbol': '$', 'decimal_places': 2},
+        )
+        self.org = Organization.objects.create(name='NekaShop', slug='neka-colonnes')
+        self.columns = [
+            ReportColumn('label', 'Motif', 50, KIND_TEXT),
+            ReportColumn('CDF', 'CDF', 24, KIND_MONEY, currency='CDF'),
+            ReportColumn('USD', 'USD', 24, KIND_MONEY, currency='USD'),
+        ]
+
+    def _spec(self, rows, **overrides):
+        params = dict(
+            title='Actif de caisse', organization=self.org, currency='CDF',
+            rows=rows, columns=self.columns,
+        )
+        params.update(overrides)
+        return ReportSpec(**params)
+
+    def _csv(self, spec):
+        return render_report(spec, 'csv').getvalue().decode('utf-8-sig').splitlines()
+
+    def _ligne_csv(self, spec, libelle):
+        for ligne in self._csv(spec):
+            cellules = [c.strip('"') for c in ligne.split(';')]
+            if cellules and cellules[0] == libelle:
+                return cellules
+        raise AssertionError(f"{libelle!r} absent du CSV")
+
+    def _ligne_xlsx(self, spec, libelle):
+        feuille = load_workbook(io.BytesIO(render_report(spec, 'xlsx').getvalue())).active
+        for rangee in feuille.iter_rows():
+            if rangee[0].value == libelle:
+                return rangee, feuille
+        raise AssertionError(f"{libelle!r} absent du classeur")
+
+
+class ColonneParDeviseTests(_DocumentParDevise):
+    """
+    Chaque colonne s'écrit dans SA devise, quelle que soit celle du document.
+
+    Le document est tenu en CDF (zéro décimale) : sans `ReportColumn.currency`,
+    une colonne « USD » aurait pris ses décimales et 120,75 $ serait sorti « 121 ».
+    """
+
+    LIGNES = [
+        {'label': 'Ventes', 'CDF': Decimal('1250036.40'), 'USD': Decimal('120.75')},
+        {'label': 'Loyer', 'CDF': None, 'USD': Decimal('300')},
+    ]
+
+    def spec(self):
+        return self._spec([dict(l) for l in self.LIGNES], group_totals=('CDF', 'USD'))
+
+    def test_le_csv_ecrit_chaque_colonne_a_ses_decimales(self):
+        ventes = self._ligne_csv(self.spec(), 'Ventes')
+        self.assertEqual(ventes[1], format_number(Decimal('1250036.40'), 0))
+        self.assertEqual(ventes[2], format_number(Decimal('120.75'), 2))
+        total = self._ligne_csv(self.spec(), 'TOTAL GÉNÉRAL')
+        self.assertEqual(total[2], format_number(Decimal('420.75'), 2))
+
+    def test_une_devise_sans_montant_reste_vide(self):
+        self.assertEqual(self._ligne_csv(self.spec(), 'Loyer')[1], '')
+
+    def test_le_classeur_formate_chaque_colonne_a_sa_devise(self):
+        for libelle in ('Ventes', 'TOTAL GÉNÉRAL'):
+            with self.subTest(ligne=libelle):
+                rangee, _ = self._ligne_xlsx(self.spec(), libelle)
+                self.assertEqual(rangee[1].number_format, '#,##0 "FC"')
+                self.assertEqual(rangee[2].number_format, '#,##0.00 "$"')
+        rangee, _ = self._ligne_xlsx(self.spec(), 'Ventes')
+        self.assertEqual(rangee[2].value, 120.75)
+
+    def test_le_pdf_ecrit_les_centimes_et_annonce_ses_colonnes(self):
+        texte = _textes_pdf(render_report(self.spec(), 'pdf').getvalue())
+        self.assertIn(format_number(Decimal('120.75'), 2), texte)
+        self.assertIn('devise de chaque colonne', texte)
+
+    def test_un_document_sans_colonne_de_devise_ne_change_pas(self):
+        spec = self._spec(
+            [{'label': 'Ventes', 'value': Decimal('120.75')}],
+            columns=[
+                ReportColumn('label', 'Motif', 50, KIND_TEXT),
+                ReportColumn('value', 'Montant', 24, KIND_MONEY),
+            ],
+        )
+        self.assertEqual(self._ligne_csv(spec, 'Ventes')[1], format_number(Decimal('120.75'), 0))
+        texte = _textes_pdf(render_report(spec, 'pdf').getvalue())
+        self.assertIn('Montants en FC', texte)
+
+
+class StyleDeLigneTests(_DocumentParDevise):
+    """Les intertitres et les totaux posés par le constructeur d'un document."""
+
+    def spec(self, **overrides):
+        return self._spec([
+            {'label': 'Les entrées', 'style': STYLE_SECTION},
+            {'label': 'Ventes', 'CDF': Decimal('5000'), 'USD': Decimal('10')},
+            {'label': 'Total des entrées', 'style': STYLE_TOTAL,
+             'CDF': Decimal('5000'), 'USD': Decimal('10')},
+        ], style_field='style', **overrides)
+
+    def test_une_ligne_de_total_est_en_relief_dans_le_classeur(self):
+        rangee, feuille = self._ligne_xlsx(self.spec(), 'Total des entrées')
+        self.assertTrue(rangee[0].font.bold)
+        self.assertTrue(rangee[1].font.bold)
+        intertitre, _ = self._ligne_xlsx(self.spec(), 'Les entrées')
+        self.assertTrue(intertitre[0].font.bold)
+        # Masquer des lignes laisserait des totaux qui ne correspondent à rien.
+        self.assertIsNone(feuille.auto_filter.ref)
+
+    def test_une_ligne_en_relief_n_entre_dans_aucun_cumul(self):
+        spec = self.spec(group_totals=('CDF', 'USD'))
+        total = self._ligne_csv(spec, 'TOTAL GÉNÉRAL')
+        self.assertEqual(total[1], format_number(Decimal('5000'), 0))
+
+    def test_le_csv_garde_les_libelles(self):
+        lignes = self._csv(self.spec())
+        self.assertTrue(any(l.startswith('Les entrées') for l in lignes))
+        self.assertTrue(any(l.startswith('Total des entrées') for l in lignes))
+
+    def test_les_trois_moteurs_ecrivent_le_meme_montant(self):
+        csv_total = self._ligne_csv(self.spec(), 'Total des entrées')
+        rangee, _ = self._ligne_xlsx(self.spec(), 'Total des entrées')
+        texte = _textes_pdf(render_report(self.spec(), 'pdf').getvalue())
+        self.assertEqual(csv_total[2], format_cell(rangee[2].value, KIND_MONEY, 2))
+        self.assertIn(csv_total[2], texte)
+
+
+
+class SousLigneDuCsvTests(_DocumentParDevise):
+    """
+    Une sous-ligne nomme sa ligne dans le CSV, où aucun retrait ne survit :
+    « Encaissé » seul, entre deux motifs, se lisait comme un motif de plus.
+    """
+
+    def spec(self):
+        return self._spec([
+            {'label': 'Ventes', 'CDF': Decimal('4000'), 'USD': Decimal('10')},
+            {'label': 'Encaissé', 'style': STYLE_DETAIL, 'CDF': Decimal('5000')},
+            {'label': 'Dont monnaie rendue', 'style': STYLE_DETAIL,
+             'CDF': Decimal('-1000')},
+            {'label': 'Autres entrées', 'USD': Decimal('3')},
+        ], style_field='style')
+
+    def test_la_sous_ligne_porte_le_nom_de_sa_ligne(self):
+        self.assertEqual(self._ligne_csv(self.spec(), 'Ventes · encaissé')[1],
+                         format_number(Decimal('5000'), 0))
+        self._ligne_csv(self.spec(), 'Ventes · dont monnaie rendue')
+
+    def test_une_ligne_ordinaire_garde_son_libelle(self):
+        self._ligne_csv(self.spec(), 'Ventes')
+        self._ligne_csv(self.spec(), 'Autres entrées')
+        with self.assertRaises(AssertionError):
+            self._ligne_csv(self.spec(), 'Encaissé')
+
+    def test_le_classeur_garde_le_retrait(self):
+        rangee, _ = self._ligne_xlsx(self.spec(), 'Encaissé')
+        self.assertGreater(rangee[0].alignment.indent, 0)
+
+    def test_sans_ligne_au_dessus_le_libelle_reste_tel_quel(self):
+        self.assertEqual(libelle_de_sous_ligne(None, 'Encaissé'), 'Encaissé')
+        self.assertEqual(libelle_de_sous_ligne('Ventes', ' Encaissé '), 'Ventes · encaissé')
+
+
+class LargeurPdfTests(TestCase):
+    def test_les_largeurs_gardent_leurs_proportions_et_remplissent_la_page(self):
+        colonnes = [ReportColumn('a', 'A', 30), ReportColumn('b', 'B', 10)]
+        largeurs = _largeurs_pdf(colonnes, 200.0)
+        self.assertAlmostEqual(sum(largeurs), 200.0)
+        self.assertAlmostEqual(largeurs[0], 3 * largeurs[1])

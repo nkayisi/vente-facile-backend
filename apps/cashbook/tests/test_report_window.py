@@ -101,6 +101,11 @@ class FenetreRefuseeTests(_SetupCaisse):
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn('scope', resp.data)
 
+    def test_une_vue_inconnue_reste_refusee(self):
+        resp = self._get('scope=monthly&vue=bilan&export_format=csv')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('vue', resp.data)
+
 
 class FenetreAccepteeTests(_SetupCaisse):
     """Le garde-fou ne doit rien fermer de ce qui marchait."""
@@ -127,6 +132,36 @@ class FenetreAccepteeTests(_SetupCaisse):
                 # Le document ANNONCE la fenêtre qu'on lui a demandée : c'est ce
                 # que le garde-fou doit laisser passer intact.
                 self.assertIn(libelles[portee], resp.content.decode('utf-8'))
+
+    def test_les_quatre_vues_rendent_leur_document_sur_chaque_portee(self):
+        """
+        Les mouvements aux quatre pas de temps ; Actif, Passif et Synthèse sur
+        le mois, l'année et la période. Le bilan d'une JOURNÉE est refusé.
+        """
+        aujourdhui = timezone.localdate()
+        fenetres = {
+            'daily': f"scope=daily&date={aujourdhui.isoformat()}",
+            'monthly': f"scope=monthly&year={aujourdhui.year}&month={aujourdhui.month}",
+            'annual': f"scope=annual&year={aujourdhui.year}",
+            'custom': f"scope=custom&date_from={aujourdhui.isoformat()}"
+                      f"&date_to={aujourdhui.isoformat()}",
+        }
+        titres = {
+            'mouvements': 'caisse', 'actif': 'Actif de caisse',
+            'passif': 'Passif de caisse', 'synthese': 'Synthèse de caisse',
+        }
+        for vue, titre in titres.items():
+            for portee, requete in fenetres.items():
+                with self.subTest(vue=vue, portee=portee):
+                    resp = self._get(f'{requete}&vue={vue}&export_format=csv')
+                    if vue != 'mouvements' and portee == 'daily':
+                        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                        self.assertIn('scope', resp.data)
+                        continue
+                    self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
+                    self.assertIn(titre, resp.content.decode('utf-8'))
+                    if vue != 'mouvements':
+                        self.assertIn(f'{vue}_caisse_', resp['Content-Disposition'])
 
     def test_sans_parametre_la_fenetre_est_celle_du_jour(self):
         resp = self._get('scope=daily&export_format=csv')

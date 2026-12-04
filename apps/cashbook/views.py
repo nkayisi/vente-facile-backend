@@ -1,7 +1,11 @@
 """
 ViewSets pour le module Livre de Caisse.
 """
+from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
+from typing import Any
+
 from django.db.models import Sum, Count, Q, F, DecimalField
 from django.db.models.functions import Coalesce, TruncDate, TruncMonth
 from django.utils import timezone
@@ -22,6 +26,7 @@ from apps.core.report_params import (
     format_day,
     month_label,
     parse_day,
+    parse_entier,
     parse_month,
     parse_year,
 )
@@ -43,8 +48,36 @@ from .serializers import (
     ExpenseListSerializer, ExpenseCreateSerializer,
     ExpenseDetailSerializer, ExpenseUpdateSerializer,
     CashMovementListSerializer, CashMovementCreateSerializer,
-    CashMovementDetailSerializer,
+    CashMovementDetailSerializer, CashMovementReportSerializer,
 )
+from .soldes import (
+    dans_les_jours,
+    devises_du_rapport,
+    ordre_des_devises,
+    periodes,
+    rapport_par_devise,
+    soldes,
+    soldes_avant,
+    soldes_courants,
+    taux_du_jour,
+    totaux_par_devise,
+)
+
+def _bornes_de_la_requete(params):
+    """
+    `?date_from=` et `?date_to=` d'une liste de mouvements, en journées du
+    marchand et INCLUSES (voir `soldes.dans_les_jours`).
+
+    Une date illisible rend 400 en nommant son champ : passée telle quelle au
+    filtre `__date`, elle faisait lever Django, donc un 500.
+    """
+    date_from = params.get('date_from')
+    date_to = params.get('date_to')
+    return dans_les_jours(
+        parse_day(date_from, champ='date_from') if date_from else None,
+        parse_day(date_to, champ='date_to') if date_to else None,
+    )
+
 
 # =============================================================================
 # INCOME CATEGORY VIEWSET
@@ -501,7 +534,7 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
         'retrieve': 'cashbook.view',
         # Exporter, c'est LIRE. Sans cette ligne, `HasPermission` refuse la
         # route à TOUS les rôles, en silence.
-        'export_report': 'cashbook.view',
+        'export_report': 'cashbook.view_reports',
         'create': 'cashbook.create_movement',
         'update': 'cashbook.create_movement',
         'partial_update': 'cashbook.create_movement',
@@ -512,6 +545,7 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
         'monthly_report': 'cashbook.view_reports',
         'annual_report': 'cashbook.view_reports',
         'custom_report': 'cashbook.view_reports',
+        'bilan': 'cashbook.view_reports',
         'balance': 'cashbook.view',
     }
 
@@ -548,87 +582,26 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
     # ------------------------------------------------------------------
     # Agrégation PAR DEVISE (jamais de somme inter-devises, jamais de
     # conversion : une caisse multi-devise reflète le tiroir physique où
-    # chaque devise se cumule séparément).
+    # chaque devise se cumule séparément). Les soldes se calculent dans
+    # `apps.cashbook.soldes`, et nulle part ailleurs.
     # ------------------------------------------------------------------
     def _primary_currency(self):
         return (self.get_organization().currency or 'CDF')
 
-    @staticmethod
-    def _currencies_in(qs):
-        # `.order_by()` neutralise l'ordering par défaut du modèle : sinon
-        # DISTINCT inclut les colonnes de tri et renvoie des devises en double.
-        return list(
-            qs.order_by().values_list('currency', flat=True).distinct()
+    def _base_de_caisse(self):
+        """Tout l'historique lisible : non annulé, dans le périmètre du rôle."""
+        return self._scope_cash_movements_to_membership(
+            CashMovement.objects.filter(
+                organization=self.get_organization(), is_cancelled=False,
+            )
         )
-
-    def _last_balance_by_currency(self, qs):
-        """Solde courant (`balance_after` du dernier mouvement) par devise."""
-        result = {}
-        for ccy in self._currencies_in(qs):
-            last = qs.filter(currency=ccy).order_by(
-                '-movement_date', '-created_at'
-            ).first()
-            result[ccy] = last.balance_after if last else Decimal('0.00')
-        return result
-
-    @staticmethod
-    def _totals_by_currency(qs):
-        """Entrées/sorties/net/count regroupés par devise."""
-        rows = qs.values('currency').annotate(
-            total_in=Sum('amount', filter=Q(direction='in'), default=Decimal('0.00')),
-            total_out=Sum('amount', filter=Q(direction='out'), default=Decimal('0.00')),
-            count=Count('id'),
-        ).order_by('currency')
-        return [
-            {
-                'currency': r['currency'],
-                'total_in': r['total_in'],
-                'total_out': r['total_out'],
-                'net': r['total_in'] - r['total_out'],
-                'count': r['count'],
-            }
-            for r in rows
-        ]
-
-    def _report_by_currency(self, base_qs, period_qs, before_date):
-        """Ouverture / entrées / sorties / clôture PAR DEVISE pour une période.
-
-        ``before_date`` : les mouvements strictement antérieurs déterminent le
-        solde d'ouverture de chaque devise (0 si la devise n'existait pas encore).
-        """
-        prev_qs = base_qs.filter(movement_date__date__lt=before_date)
-        opening_map = self._last_balance_by_currency(prev_qs)
-        period_totals = {r['currency']: r for r in self._totals_by_currency(period_qs)}
-        rows = []
-        for ccy in sorted(set(opening_map) | set(period_totals)):
-            opening = opening_map.get(ccy, Decimal('0.00'))
-            t = period_totals.get(ccy)
-            tin = t['total_in'] if t else Decimal('0.00')
-            tout = t['total_out'] if t else Decimal('0.00')
-            rows.append({
-                'currency': ccy,
-                'opening_balance': opening,
-                'total_in': tin,
-                'total_out': tout,
-                'net': tin - tout,
-                'closing_balance': opening + tin - tout,
-            })
-        return rows
 
     def get_queryset(self):
         queryset = super().get_queryset()
 
         queryset = self._scope_cash_movements_to_membership(queryset)
 
-        # Filtres de date
-        date_from = self.request.query_params.get('date_from')
-        date_to = self.request.query_params.get('date_to')
-        if date_from:
-            queryset = queryset.filter(movement_date__date__gte=date_from)
-        if date_to:
-            queryset = queryset.filter(movement_date__date__lte=date_to)
-
-        return queryset
+        return queryset.filter(_bornes_de_la_requete(self.request.query_params))
 
     def perform_create(self, serializer):
         """Le corps vit dans `services.create_manual_cash_movement`, partagé avec le journal."""
@@ -653,34 +626,31 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
 
     @action(detail=False, methods=['get'])
     def balance(self, request):
-        """Solde actuel de la caisse, ventilé PAR DEVISE (tiroir physique)."""
-        organization = self.get_organization()
-        primary = self._primary_currency()
+        """
+        Solde actuel de la caisse, ventilé PAR DEVISE (tiroir physique).
 
-        scoped_qs = self._scope_cash_movements_to_membership(
-            CashMovement.objects.filter(organization=organization, is_cancelled=False)
+        Le solde est la SOMME des mouvements lisibles, plus le dernier
+        `balance_after` : celui-ci ment après une vente faite hors ligne, après
+        une annulation et pour un rôle borné (voir `apps/cashbook/soldes.py`).
+        C'est aussi le calcul de la clôture des rapports : l'accueil du livre
+        de caisse et le rapport du jour disent le même chiffre.
+        """
+        primary = self._primary_currency()
+        scoped_qs = self._base_de_caisse()
+
+        balances = soldes(scoped_qs)
+        today_totals = totaux_par_devise(
+            scoped_qs.filter(dans_les_jours(timezone.localdate(), timezone.localdate()))
         )
 
-        # Solde courant par devise (dernier balance_after de chaque devise).
-        balances = self._last_balance_by_currency(scoped_qs)
-
-        # Totaux du jour par devise.
-        today = timezone.localdate()
-        today_totals = {
-            r['currency']: r
-            for r in self._totals_by_currency(scoped_qs.filter(movement_date__date=today))
-        }
-
-        currencies = sorted(set(balances) | set(today_totals))
         by_currency = []
-        for ccy in currencies:
-            bal = balances.get(ccy, Decimal('0.00'))
-            t = today_totals.get(ccy)
-            tin = t['total_in'] if t else Decimal('0.00')
-            tout = t['total_out'] if t else Decimal('0.00')
+        for ccy in ordre_des_devises(primary, balances, today_totals):
+            t = today_totals.get(ccy) or {}
+            tin = t.get('total_in', Decimal('0.00'))
+            tout = t.get('total_out', Decimal('0.00'))
             by_currency.append({
                 'currency': ccy,
-                'balance': bal,
+                'balance': balances.get(ccy, Decimal('0.00')),
                 'today_in': tin,
                 'today_out': tout,
                 'today_net': tin - tout,
@@ -706,18 +676,15 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
             CashMovement.objects.filter(organization=organization, is_cancelled=False)
         )
 
-        # Filtres de date
-        date_from = request.query_params.get('date_from')
-        date_to = request.query_params.get('date_to')
-        if date_from:
-            queryset = queryset.filter(movement_date__date__gte=date_from)
-        if date_to:
-            queryset = queryset.filter(movement_date__date__lte=date_to)
+        queryset = queryset.filter(_bornes_de_la_requete(request.query_params))
 
         primary = self._primary_currency()
 
         # Totaux PAR DEVISE (jamais de somme inter-devises).
-        by_currency = self._totals_by_currency(queryset)
+        by_currency = [
+            {'currency': devise, **totaux}
+            for devise, totaux in sorted(totaux_par_devise(queryset).items())
+        ]
 
         # Par type de mouvement (ventilé par devise).
         by_type = queryset.values(
@@ -754,18 +721,23 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
         })
 
     # ------------------------------------------------------------------
-    # Constructeurs partagés par les rapports et par leur EXPORT
+    # Les rapports de caisse : UNE fenêtre, UN calcul
     # ------------------------------------------------------------------
     #
-    # Les quatre rapports (journalier, mensuel, annuel, personnalisé) ne
-    # diffèrent que par leur fenêtre et leur pas de temps. Ce qui suit est
-    # appelé par les actions paginées ET par `export_report`, pour que le
-    # fichier ne puisse pas dire autre chose que l'écran.
+    # ┌──────────────────────────────────────────────────────────────────┐
+    # │ L'ÉCRAN ET LE DOCUMENT AVAIENT DEUX FENÊTRES.                    │
+    # │                                                                  │
+    # │ Les quatre actions JSON lisaient leurs paramètres elles-mêmes :  │
+    # │ date brute passée à l'ORM, `int()` non gardé (500 sur une faute  │
+    # │ de frappe), année prise en UTC. L'export, lui, passait par        │
+    # │ `_report_window`. Tout passe désormais par `_rapport_de_caisse`, │
+    # │ et le fichier ne peut plus dire autre chose que l'écran.         │
+    # └──────────────────────────────────────────────────────────────────┘
 
     @staticmethod
     def _movements_by_day(movements):
         """Totaux par jour, ventilés par devise."""
-        return movements.annotate(
+        return movements.order_by().annotate(
             day=TruncDate('movement_date')
         ).values('day', 'currency').annotate(
             total_in=Sum('amount', filter=Q(direction='in'), default=Decimal('0.00')),
@@ -776,7 +748,7 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
     @staticmethod
     def _movements_by_month(movements):
         """Totaux par mois, ventilés par devise."""
-        return movements.annotate(
+        return movements.order_by().annotate(
             month=TruncMonth('movement_date')
         ).values('month', 'currency').annotate(
             total_in=Sum('amount', filter=Q(direction='in'), default=Decimal('0.00')),
@@ -784,21 +756,20 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
             count=Count('id'),
         ).order_by('month', 'currency')
 
-    def _report_window(self, request, scope):
+    def _report_window(self, request, scope) -> 'FenetreDeCaisse':
         """
         La fenêtre d'un rapport de caisse, et ce qu'elle recouvre.
 
-        Rend `(libelle, base_qs, movements, borne)` : `base_qs` sert à calculer
-        le solde d'ouverture (il porte TOUT l'historique), `movements` la
-        période, et `borne` la date à laquelle l'ouverture est relevée.
+        `base_qs` porte TOUT l'historique lisible (pour l'ouverture),
+        `movements` la période, `debut` et `fin` ses bornes, incluses.
 
         ┌──────────────────────────────────────────────────────────────────────┐
         │ ⚠ ICI, `filter_queryset` N'EST JAMAIS APPELÉ.                       │
         │                                                                      │
         │ Seul le périmètre du RÔLE s'applique                                 │
         │ (`_scope_cash_movements_to_membership`). Tout `?warehouse=` ou       │
-        │ `?user=` envoyé sur ces quatre rapports serait donc IGNORÉ, en       │
-        │ silence - et l'en-tête du document n'en dit rien non plus.           │
+        │ `?user=` envoyé sur ces rapports serait donc IGNORÉ, en silence - et │
+        │ l'en-tête du document n'en dit rien non plus.                        │
         │                                                                      │
         │ Ce n'est pas un défaut aujourd'hui : aucune des deux surfaces ne les │
         │ envoie (`app/dashboard/cashbook/reports` n'a pas de                  │
@@ -809,48 +780,55 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
         │ puis écrire les deux lignes de `perimeter_filters` dans l'en-tête.   │
         └──────────────────────────────────────────────────────────────────────┘
         """
+        import calendar
         import datetime
 
-        organization = self.get_organization()
-        base_qs = self._scope_cash_movements_to_membership(
-            CashMovement.objects.filter(organization=organization, is_cancelled=False)
-        )
+        base_qs = self._base_de_caisse()
         p = request.query_params
-
         aujourdhui = timezone.localdate()
 
         if scope == 'daily':
             jour = parse_day(p['date']) if p.get('date') else aujourdhui
-            return (
-                f"Journée du {format_day(jour.isoformat())}",
-                base_qs,
-                base_qs.filter(movement_date__date=jour).select_related(
+            return FenetreDeCaisse(
+                scope=scope,
+                libelle=f"Journée du {format_day(jour.isoformat())}",
+                base_qs=base_qs,
+                # ⚠ Un ordre TOTAL : le solde courant de chaque mouvement en
+                # dépend, et deux mouvements de la même seconde ne doivent pas
+                # changer de place d'une page à l'autre.
+                movements=base_qs.filter(dans_les_jours(jour, jour)).select_related(
                     'payment_method', 'sale', 'expense', 'customer', 'supplier',
-                    'created_by',
-                ).order_by('movement_date'),
-                jour,
+                    'created_by', 'income_category', 'expense_category',
+                ).order_by('movement_date', 'created_at', 'id'),
+                debut=jour,
+                fin=jour,
             )
 
         if scope == 'monthly':
             annee = parse_year(p.get('year'), aujourdhui.year)
             mois = parse_month(p.get('month'), aujourdhui.month)
-            premier = datetime.date(annee, mois, 1)
-            return (
-                month_label(f"{annee:04d}-{mois:02d}"),
-                base_qs,
-                base_qs.filter(
-                    movement_date__year=annee, movement_date__month=mois
-                ),
-                premier,
+            debut = datetime.date(annee, mois, 1)
+            fin = datetime.date(annee, mois, calendar.monthrange(annee, mois)[1])
+            return FenetreDeCaisse(
+                scope=scope,
+                libelle=month_label(f"{annee:04d}-{mois:02d}"),
+                base_qs=base_qs,
+                movements=base_qs.filter(dans_les_jours(debut, fin)),
+                debut=debut,
+                fin=fin,
             )
 
         if scope == 'annual':
             annee = parse_year(p.get('year'), aujourdhui.year)
-            return (
-                f"Année {annee}",
-                base_qs,
-                base_qs.filter(movement_date__year=annee),
-                datetime.date(annee, 1, 1),
+            debut = datetime.date(annee, 1, 1)
+            fin = datetime.date(annee, 12, 31)
+            return FenetreDeCaisse(
+                scope=scope,
+                libelle=f"Année {annee}",
+                base_qs=base_qs,
+                movements=base_qs.filter(dans_les_jours(debut, fin)),
+                debut=debut,
+                fin=fin,
             )
 
         debut, fin = p.get('date_from'), p.get('date_to')
@@ -860,19 +838,164 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
             )
         debut = parse_day(debut, champ='date_from')
         fin = parse_day(fin, champ='date_to')
-        return (
-            f"Du {format_day(debut.isoformat())} au {format_day(fin.isoformat())}",
-            base_qs,
-            base_qs.filter(
-                movement_date__date__gte=debut, movement_date__date__lte=fin
-            ),
-            debut,
+        if debut > fin:
+            raise DRFValidationError(
+                {'date_to': "La date de fin doit suivre la date de début."}
+            )
+        return FenetreDeCaisse(
+            scope=scope,
+            libelle=f"Du {format_day(debut.isoformat())} au {format_day(fin.isoformat())}",
+            base_qs=base_qs,
+            movements=base_qs.filter(dans_les_jours(debut, fin)),
+            debut=debut,
+            fin=fin,
         )
+
+    def _rapport_de_caisse(self, request, scope) -> 'RapportDeCaisse':
+        """
+        Ouverture, totaux et colonnes d'un rapport, pour l'écran comme pour le
+        document : le seul endroit où ils se calculent.
+        """
+        fenetre = self._report_window(request, scope)
+        principale = self._primary_currency()
+        ouverture = soldes_avant(fenetre.base_qs, fenetre.debut)
+        totaux = totaux_par_devise(fenetre.movements)
+        devises = devises_du_rapport(principale, ouverture, totaux)
+        return RapportDeCaisse(
+            fenetre=fenetre,
+            principale=principale,
+            ouverture=ouverture,
+            totaux=totaux,
+            devises=devises,
+            by_currency=rapport_par_devise(devises, ouverture, totaux),
+        )
+
+    def _champs_communs(self, rapport) -> dict:
+        """
+        Les champs que portent les quatre rapports.
+
+        `currencies` nomme les colonnes de l'écran (une par devise, la
+        principale en tête). `by_type` reste servi pour les terminaux en
+        service, qui l'affichent encore ; les écrans neufs ne le lisent plus.
+        Le bilan a son propre point d'accès (`/bilan/`).
+        """
+        zero = Decimal('0.00')
+        ligne = next(
+            (r for r in rapport.by_currency if r['currency'] == rapport.principale),
+            {'opening_balance': zero, 'closing_balance': zero,
+             'total_in': zero, 'total_out': zero, 'net': zero},
+        )
+        by_type = rapport.fenetre.movements.order_by().values(
+            'currency', 'movement_type', 'direction'
+        ).annotate(
+            total=Sum('amount', default=Decimal('0.00')),
+            count=Count('id'),
+        ).order_by('currency', 'direction', '-total')
+        return {
+            'currency': rapport.principale,
+            'currencies': rapport.devises,
+            'opening_balance': ligne['opening_balance'],
+            'closing_balance': ligne['closing_balance'],
+            'total_in': ligne['total_in'],
+            'total_out': ligne['total_out'],
+            'net': ligne['net'],
+            'by_currency': rapport.by_currency,
+            'by_type': list(by_type),
+        }
+
+    def _portee(self, request):
+        """La portée demandée (`daily` par défaut), ou un refus qui la nomme."""
+        from apps.cashbook.reports import SCOPE_BASENAMES
+
+        scope = (request.query_params.get('scope') or 'daily').strip()
+        if scope not in SCOPE_BASENAMES:
+            raise DRFValidationError({
+                'scope': "Portée inconnue. Attendu : "
+                         + ', '.join(sorted(SCOPE_BASENAMES)) + '.',
+            })
+        return scope
+
+    @staticmethod
+    def _portee_du_bilan(scope):
+        """Le bilan ne se tire pas sur une journée : refus nommé."""
+        from apps.cashbook.bilan import PORTEES_DU_BILAN, REFUS_PORTEE
+
+        if scope not in PORTEES_DU_BILAN:
+            raise DRFValidationError({'scope': REFUS_PORTEE})
+
+    @staticmethod
+    def _tri(request):
+        """Le tri du bilan (alphabétique par défaut), ou un refus qui le nomme."""
+        from apps.cashbook.bilan import TRI_DEFAUT, TRIS
+
+        tri = (request.query_params.get('tri') or TRI_DEFAUT).strip()
+        if tri not in TRIS:
+            raise DRFValidationError({
+                'tri': "Tri inconnu. Attendu : " + ', '.join(TRIS) + '.',
+            })
+        return tri
+
+    def _taux(self, rapport):
+        """Le taux du jour des devises du rapport, pour convertir ses SOLDES."""
+        return taux_du_jour(self.get_organization(), rapport.devises, rapport.principale)
+
+    def _bilan(self, rapport, tri):
+        """Le bilan de la fenêtre d'un rapport : mêmes colonnes, même report."""
+        from apps.cashbook.bilan import construire_bilan
+
+        fenetre = rapport.fenetre
+        return construire_bilan(
+            fenetre.movements,
+            devises=rapport.devises, ouverture=rapport.ouverture,
+            principale=rapport.principale, scope=fenetre.scope,
+            libelle=fenetre.libelle, debut=fenetre.debut, fin=fenetre.fin,
+            taux=self._taux(rapport), tri=tri,
+        )
+
+    @action(detail=False, methods=['get'], url_path='bilan')
+    def bilan(self, request):
+        """
+        L'Actif, le Passif et la Synthèse de caisse d'un mois, d'une année ou
+        d'une période : la fenêtre « Bilan de caisse ».
+
+        Les trois vues sont rendues ensemble (`vues`) : elles lisent les mêmes
+        lignes, et la fenêtre qui passe de l'une à l'autre n'a rien à redemander.
+        """
+        from apps.cashbook.bilan import bilan_en_json
+
+        scope = self._portee(request)
+        self._portee_du_bilan(scope)
+        tri = self._tri(request)
+        rapport = self._rapport_de_caisse(request, scope)
+        return Response(bilan_en_json(self._bilan(rapport, tri)))
+
+    @staticmethod
+    def _nets_convertis(movements, *, par_mois):
+        """
+        Le net de chaque jour (ou mois), en devise principale, au taux FIGÉ :
+        la colonne « Net converti » des documents de période.
+        """
+        from .soldes import CHAMP_CONVERTI, cle_de_periode, montant_converti
+
+        tronc = TruncMonth('movement_date') if par_mois else TruncDate('movement_date')
+        lignes = movements.order_by().annotate(borne=tronc).values('borne').annotate(
+            net=Sum(montant_converti(), output_field=CHAMP_CONVERTI),
+        )
+        cles = {}
+        for l in lignes:
+            if l['borne'] is None:
+                continue
+            cles[cle_de_periode(l['borne'], par_mois=par_mois)] = l['net'] or Decimal('0')
+        return cles
 
     @action(detail=False, methods=['get'], url_path='export-report')
     def export_report(self, request):
         """
-        Les quatre rapports de caisse, en PDF, classeur ou CSV.
+        Les rapports de caisse, en PDF, classeur ou CSV.
+
+        `?vue=` choisit le document : `mouvements` (par défaut, le rapport de
+        l'onglet), `actif`, `passif` ou `synthese` (mois, année ou période
+        seulement). `?tri=` range les motifs d'un bilan.
 
         ┌──────────────────────────────────────────────────────────────────┐
         │ LE JOURNALIER PORTE LA JOURNÉE ENTIÈRE.                          │
@@ -884,141 +1007,99 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
         └──────────────────────────────────────────────────────────────────┘
         """
         from apps.cashbook.reports import (
-            SCOPE_BASENAMES,
+            VUES_DOCUMENT,
+            basename,
+            build_bilan_cash_report,
             build_daily_cash_report,
             build_period_cash_report,
         )
 
         fmt = self.get_export_format(request)
-        scope = (request.query_params.get('scope') or 'daily').strip()
-        if scope not in SCOPE_BASENAMES:
+        scope = self._portee(request)
+        vue = (request.query_params.get('vue') or 'mouvements').strip()
+        if vue not in VUES_DOCUMENT:
             raise DRFValidationError({
-                'scope': "Portée inconnue. Attendu : "
-                         + ', '.join(sorted(SCOPE_BASENAMES)) + '.',
+                'vue': "Vue inconnue. Attendu : " + ', '.join(VUES_DOCUMENT) + '.',
             })
+        if vue != 'mouvements':
+            self._portee_du_bilan(scope)
+        tri = self._tri(request)
 
         organization = self.get_organization()
-        libelle, base_qs, movements, borne = self._report_window(request, scope)
-        by_currency = self._report_by_currency(base_qs, movements, borne)
-        primary = self._primary_currency()
+        rapport = self._rapport_de_caisse(request, scope)
+        movements = rapport.fenetre.movements
+        commun = {'by_currency': rapport.by_currency, 'currency': rapport.principale}
 
-        if scope == 'daily':
+        if vue != 'mouvements':
+            spec = build_bilan_cash_report(
+                organization, scope=scope, vue=vue, bilan=self._bilan(rapport, tri), **commun,
+            )
+        elif scope == 'daily':
+            tous = list(movements)
+            soldes_courants(tous, rapport.ouverture)
             spec = build_daily_cash_report(
-                organization, libelle=libelle, movements=movements,
-                by_currency=by_currency, currency=primary,
+                organization, libelle=rapport.fenetre.libelle, movements=tous,
+                devises=rapport.devises, taux=self._taux(rapport), **commun,
             )
         else:
             par_mois = scope == 'annual'
-            buckets = (
+            seaux = (
                 self._movements_by_month(movements) if par_mois
                 else self._movements_by_day(movements)
             )
             spec = build_period_cash_report(
-                organization, scope=scope, libelle=libelle, buckets=buckets,
-                by_currency=by_currency, currency=primary, par_mois=par_mois,
+                organization, scope=scope, libelle=rapport.fenetre.libelle,
+                periodes=periodes(seaux, rapport.devises, rapport.ouverture,
+                                  par_mois=par_mois),
+                nets_convertis=self._nets_convertis(movements, par_mois=par_mois),
+                devises=rapport.devises, taux=self._taux(rapport), **commun,
             )
 
-        return self.render_export(spec, SCOPE_BASENAMES[scope], fmt)
+        return self.render_export(spec, basename(scope, vue), fmt)
 
     @action(detail=False, methods=['get'], url_path='daily-report')
     def daily_report(self, request):
-        """Rapport journalier détaillé."""
-        organization = self.get_organization()
-        date_str = request.query_params.get('date', timezone.localdate().isoformat())
+        """
+        Rapport journalier détaillé.
 
-        base_qs = self._scope_cash_movements_to_membership(
-            CashMovement.objects.filter(organization=organization, is_cancelled=False)
+        Le solde courant de chaque mouvement (`running_balance`) est calculé
+        sur la JOURNÉE ENTIÈRE, depuis l'ouverture, PUIS la liste est paginée :
+        calculé sur une page, il repartirait de zéro à la page suivante.
+        """
+        rapport = self._rapport_de_caisse(request, 'daily')
+        p = request.query_params
+        page = parse_entier(
+            p.get('page'), 1, champ='page', mini=1, maxi=1_000_000,
+            message="Numéro de page attendu (1 ou plus).",
+        )
+        page_size = parse_entier(
+            p.get('page_size'), 20, champ='page_size', mini=1, maxi=500,
+            message="Taille de page attendue entre 1 et 500.",
         )
 
-        movements = base_qs.filter(
-            movement_date__date=date_str,
-        ).select_related(
-            'payment_method', 'sale', 'expense', 'customer', 'supplier', 'created_by'
-        ).order_by('movement_date')
+        tous = list(rapport.fenetre.movements)
+        soldes_courants(tous, rapport.ouverture)
+        total = len(tous)
+        debut = (page - 1) * page_size
 
-        primary = self._primary_currency()
-
-        # Ouverture / totaux / clôture PAR DEVISE.
-        by_currency = self._report_by_currency(base_qs, movements, date_str)
-
-        # Par type (ventilé par devise).
-        by_type = movements.values(
-            'currency', 'movement_type', 'direction'
-        ).annotate(
-            total=Sum('amount', default=Decimal('0.00')),
-            count=Count('id'),
-        ).order_by('currency', 'direction', '-total')
-
-        # Pagination des mouvements
-        page = int(request.query_params.get('page', 1))
-        page_size = int(request.query_params.get('page_size', 20))
-
-        all_movements = list(movements)
-        total_movements = len(all_movements)
-
-        start_idx = (page - 1) * page_size
-        end_idx = start_idx + page_size
-        paginated_movements = all_movements[start_idx:end_idx]
-
-        # Scalaires = devise principale (rétro-compat).
-        primary_row = next(
-            (r for r in by_currency if r['currency'] == primary),
-            {'opening_balance': Decimal('0.00'), 'closing_balance': Decimal('0.00'),
-             'total_in': Decimal('0.00'), 'total_out': Decimal('0.00'), 'net': Decimal('0.00')},
-        )
         return Response({
-            'date': date_str,
-            'currency': primary,
-            'opening_balance': primary_row['opening_balance'],
-            'closing_balance': primary_row['closing_balance'],
-            'total_in': primary_row['total_in'],
-            'total_out': primary_row['total_out'],
-            'net': primary_row['net'],
-            'by_currency': by_currency,
-            'by_type': list(by_type),
+            **self._champs_communs(rapport),
+            'date': rapport.fenetre.debut.isoformat(),
             'movements': {
-                'results': CashMovementListSerializer(paginated_movements, many=True).data,
-                'count': total_movements,
+                'results': CashMovementReportSerializer(
+                    tous[debut:debut + page_size], many=True,
+                ).data,
+                'count': total,
                 'page': page,
                 'page_size': page_size,
-                'total_pages': (total_movements + page_size - 1) // page_size if page_size > 0 else 0,
+                'total_pages': (total + page_size - 1) // page_size,
             },
         })
 
-    @action(detail=False, methods=['get'], url_path='monthly-report')
-    def monthly_report(self, request):
-        """Rapport mensuel avec totaux par jour."""
-        organization = self.get_organization()
-        year = int(request.query_params.get('year', timezone.now().year))
-        month = int(request.query_params.get('month', timezone.now().month))
-
-        primary = self._primary_currency()
-        base_qs = self._scope_cash_movements_to_membership(
-            CashMovement.objects.filter(organization=organization, is_cancelled=False)
-        )
-        movements = base_qs.filter(
-            movement_date__year=year,
-            movement_date__month=month,
-        )
-
-        import datetime
-        first_day = datetime.date(year, month, 1)
-
-        # Ouverture / totaux / clôture PAR DEVISE.
-        by_currency = self._report_by_currency(base_qs, movements, first_day)
-
-        by_day = self._movements_by_day(movements)
-
-        # Par type (ventilé par devise)
-        by_type = movements.values(
-            'currency', 'movement_type', 'direction'
-        ).annotate(
-            total=Sum('amount', default=Decimal('0.00')),
-            count=Count('id'),
-        ).order_by('currency', 'direction', '-total')
-
-        # Par catégorie de dépense (ventilé par devise)
-        expense_by_category = movements.filter(
+    @staticmethod
+    def _depenses_par_categorie(movements):
+        """Le détail des dépenses par catégorie, que le terminal affiche."""
+        return list(movements.order_by().filter(
             movement_type='expense',
             expense__isnull=False,
         ).values(
@@ -1026,157 +1107,82 @@ class CashMovementViewSet(ExportResponseMixin, TenantViewSetMixin,
         ).annotate(
             total=Sum('amount', default=Decimal('0.00')),
             count=Count('id'),
-        ).order_by('-total')
+        ).order_by('-total'))
 
-        # Scalaires = devise principale (rétro-compat).
-        primary_row = next(
-            (r for r in by_currency if r['currency'] == primary),
-            {'opening_balance': Decimal('0.00'), 'closing_balance': Decimal('0.00'),
-             'total_in': Decimal('0.00'), 'total_out': Decimal('0.00'), 'net': Decimal('0.00')},
+    def _rapport_de_periode(self, request, scope, *, par_mois):
+        """
+        Le corps commun aux rapports mensuel, annuel et personnalisé.
+
+        `periods` est le détail par jour (ou par mois) DÉJÀ pivoté : chaque
+        devise sur chaque période, son solde reporté. C'est ce que lisent les
+        écrans neufs, une colonne par devise ; `by_day` / `by_month` et
+        `expense_by_category` restent servis pour les terminaux en service.
+        """
+        rapport = self._rapport_de_caisse(request, scope)
+        movements = rapport.fenetre.movements
+        seaux = list(
+            self._movements_by_month(movements) if par_mois
+            else self._movements_by_day(movements)
         )
-        opening_balance = primary_row['opening_balance']
-        closing_balance = primary_row['closing_balance']
-
-        return Response({
-            'year': year,
-            'month': month,
-            'currency': primary,
-            'opening_balance': opening_balance,
-            'closing_balance': closing_balance,
-            'total_in': primary_row['total_in'],
-            'total_out': primary_row['total_out'],
-            'net': primary_row['net'],
+        return rapport, {
+            **self._champs_communs(rapport),
             'count': movements.count(),
-            'by_currency': by_currency,
-            'by_day': list(by_day),
-            'by_type': list(by_type),
-            'expense_by_category': list(expense_by_category),
+            'expense_by_category': self._depenses_par_categorie(movements),
+            'periods': periodes(seaux, rapport.devises, rapport.ouverture, par_mois=par_mois),
+        }, seaux
+
+    @action(detail=False, methods=['get'], url_path='monthly-report')
+    def monthly_report(self, request):
+        """Rapport mensuel avec totaux par jour."""
+        rapport, corps, seaux = self._rapport_de_periode(request, 'monthly', par_mois=False)
+        return Response({
+            **corps,
+            'year': rapport.fenetre.debut.year,
+            'month': rapport.fenetre.debut.month,
+            'by_day': seaux,
         })
 
     @action(detail=False, methods=['get'], url_path='annual-report')
     def annual_report(self, request):
         """Rapport annuel avec totaux par mois."""
-        organization = self.get_organization()
-        year = int(request.query_params.get('year', timezone.now().year))
-
-        primary = self._primary_currency()
-        base_qs = self._scope_cash_movements_to_membership(
-            CashMovement.objects.filter(organization=organization, is_cancelled=False)
-        )
-        movements = base_qs.filter(movement_date__year=year)
-
-        import datetime
-        first_day = datetime.date(year, 1, 1)
-
-        # Ouverture / totaux / clôture PAR DEVISE.
-        by_currency = self._report_by_currency(base_qs, movements, first_day)
-
-        by_month = self._movements_by_month(movements)
-
-        # Par type (ventilé par devise)
-        by_type = movements.values(
-            'currency', 'movement_type', 'direction'
-        ).annotate(
-            total=Sum('amount', default=Decimal('0.00')),
-            count=Count('id'),
-        ).order_by('currency', 'direction', '-total')
-
-        # Par catégorie de dépense (ventilé par devise)
-        expense_by_category = movements.filter(
-            movement_type='expense',
-            expense__isnull=False,
-        ).values(
-            'currency', 'expense__category__name', 'expense__category__color'
-        ).annotate(
-            total=Sum('amount', default=Decimal('0.00')),
-            count=Count('id'),
-        ).order_by('-total')
-
-        # Scalaires = devise principale (rétro-compat).
-        primary_row = next(
-            (r for r in by_currency if r['currency'] == primary),
-            {'opening_balance': Decimal('0.00'), 'closing_balance': Decimal('0.00'),
-             'total_in': Decimal('0.00'), 'total_out': Decimal('0.00'), 'net': Decimal('0.00')},
-        )
+        rapport, corps, seaux = self._rapport_de_periode(request, 'annual', par_mois=True)
         return Response({
-            'year': year,
-            'currency': primary,
-            'opening_balance': primary_row['opening_balance'],
-            'closing_balance': primary_row['closing_balance'],
-            'total_in': primary_row['total_in'],
-            'total_out': primary_row['total_out'],
-            'net': primary_row['net'],
-            'count': movements.count(),
-            'by_currency': by_currency,
-            'by_month': list(by_month),
-            'by_type': list(by_type),
-            'expense_by_category': list(expense_by_category),
+            **corps,
+            'year': rapport.fenetre.debut.year,
+            'by_month': seaux,
         })
 
     @action(detail=False, methods=['get'], url_path='custom-report')
     def custom_report(self, request):
         """Rapport personnalisé sur une période donnée."""
-        organization = self.get_organization()
-        date_from = request.query_params.get('date_from')
-        date_to = request.query_params.get('date_to')
-
-        if not date_from or not date_to:
-            return Response(
-                {'detail': "Les paramètres date_from et date_to sont requis."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        primary = self._primary_currency()
-        base_qs = self._scope_cash_movements_to_membership(
-            CashMovement.objects.filter(organization=organization, is_cancelled=False)
-        )
-        movements = base_qs.filter(
-            movement_date__date__gte=date_from,
-            movement_date__date__lte=date_to,
-        )
-
-        # Ouverture / totaux / clôture PAR DEVISE.
-        by_currency = self._report_by_currency(base_qs, movements, date_from)
-
-        by_day = self._movements_by_day(movements)
-
-        # Par type (ventilé par devise)
-        by_type = movements.values(
-            'currency', 'movement_type', 'direction'
-        ).annotate(
-            total=Sum('amount', default=Decimal('0.00')),
-            count=Count('id'),
-        ).order_by('currency', 'direction', '-total')
-
-        # Par catégorie de dépense (ventilé par devise)
-        expense_by_category = movements.filter(
-            movement_type='expense',
-            expense__isnull=False,
-        ).values(
-            'currency', 'expense__category__name', 'expense__category__color'
-        ).annotate(
-            total=Sum('amount', default=Decimal('0.00')),
-            count=Count('id'),
-        ).order_by('-total')
-
-        # Scalaires = devise principale (rétro-compat).
-        primary_row = next(
-            (r for r in by_currency if r['currency'] == primary),
-            {'opening_balance': Decimal('0.00'), 'closing_balance': Decimal('0.00'),
-             'total_in': Decimal('0.00'), 'total_out': Decimal('0.00'), 'net': Decimal('0.00')},
-        )
+        rapport, corps, seaux = self._rapport_de_periode(request, 'custom', par_mois=False)
         return Response({
-            'date_from': date_from,
-            'date_to': date_to,
-            'currency': primary,
-            'opening_balance': primary_row['opening_balance'],
-            'closing_balance': primary_row['closing_balance'],
-            'total_in': primary_row['total_in'],
-            'total_out': primary_row['total_out'],
-            'net': primary_row['net'],
-            'count': movements.count(),
-            'by_currency': by_currency,
-            'by_day': list(by_day),
-            'by_type': list(by_type),
-            'expense_by_category': list(expense_by_category),
+            **corps,
+            'date_from': rapport.fenetre.debut.isoformat(),
+            'date_to': rapport.fenetre.fin.isoformat(),
+            'by_day': seaux,
         })
+
+
+@dataclass(frozen=True)
+class FenetreDeCaisse:
+    """Une fenêtre de rapport : sa portée, son libellé, ses mouvements, ses bornes."""
+
+    scope: str
+    libelle: str
+    base_qs: Any
+    movements: Any
+    debut: date
+    fin: date
+
+
+@dataclass(frozen=True)
+class RapportDeCaisse:
+    """Ce que les rapports, le bilan et leurs documents lisent tous."""
+
+    fenetre: FenetreDeCaisse
+    principale: str
+    ouverture: dict
+    totaux: dict
+    devises: list
+    by_currency: list

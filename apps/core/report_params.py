@@ -102,6 +102,14 @@ def _entier_borne(value, champ, mini, maxi, message):
     return nombre
 
 
+def parse_entier(value, defaut: int, *, champ: str, mini: int, maxi: int,
+                 message: str) -> int:
+    """Un entier de requête dans ses bornes (une page, une taille), ou un refus nommé."""
+    if value in (None, ''):
+        return defaut
+    return _entier_borne(value, champ, mini, maxi, message)
+
+
 def parse_year(value, defaut: int, *, champ='year') -> int:
     """
     L'année demandée, ou celle par défaut.

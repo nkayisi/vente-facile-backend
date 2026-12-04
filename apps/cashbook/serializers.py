@@ -427,6 +427,28 @@ class CashMovementListSerializer(serializers.ModelSerializer):
         return None
 
 
+class CashMovementReportSerializer(CashMovementListSerializer):
+    """
+    Un mouvement dans un rapport : avec le solde de SA devise après lui.
+
+    `running_balance` est calculé par le rapport (`soldes.soldes_courants`),
+    depuis l'ouverture de la fenêtre. Il remplace `balance_after` dans les
+    rapports, que l'on garde pour les terminaux en service : celui-ci est
+    écrit à la création et ment après une vente faite hors ligne, après une
+    annulation, et pour un rôle borné.
+    """
+
+    running_balance = serializers.SerializerMethodField()
+
+    class Meta(CashMovementListSerializer.Meta):
+        fields = CashMovementListSerializer.Meta.fields + ['running_balance']
+
+    def get_running_balance(self, obj):
+        from .soldes import en_chaine
+
+        valeur = getattr(obj, 'running_balance', None)
+        return None if valeur is None else en_chaine(valeur)
+
 class ExpenseCashMovementSerializer(CashMovementListSerializer):
     """
     La sortie d'argent d'une dépense, vue depuis sa fiche.

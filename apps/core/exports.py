@@ -81,6 +81,60 @@ NUMERIC_KINDS = {KIND_NUMBER, KIND_QUANTITY, KIND_MONEY}
 RIGHT_ALIGNED_KINDS = NUMERIC_KINDS | {KIND_MEASURE}
 
 
+#: Styles de ligne (voir `ReportSpec.style_field`).
+STYLE_SECTION = 'section'
+STYLE_TOTAL = 'total'
+STYLE_GRAND_TOTAL = 'grand_total'
+STYLES_EN_RELIEF = (STYLE_SECTION, STYLE_TOTAL, STYLE_GRAND_TOTAL)
+#: Une sous-ligne : le détail de la ligne qui la précède (« Encaissé » et
+#: « Dont monnaie rendue » sous « Ventes »). Libellé en retrait, jamais en
+#: relief, et hors de tout cumul de colonne : elle redit une partie de sa ligne.
+STYLE_DETAIL = 'detail'
+
+
+def style_de(spec, row) -> str | None:
+    """Le style d'une ligne, ou None pour une ligne ordinaire."""
+    champ = getattr(spec, 'style_field', None)
+    style = row.get(champ) if champ else None
+    return style if style in STYLES_EN_RELIEF else None
+
+
+def est_detail(spec, row) -> bool:
+    """Vrai pour une sous-ligne (`STYLE_DETAIL`)."""
+    champ = getattr(spec, 'style_field', None)
+    return bool(champ) and row.get(champ) == STYLE_DETAIL
+
+
+def libelle_de_sous_ligne(parent, libelle) -> str:
+    """
+    Le libellé d'une sous-ligne dans un CSV : « Ventes · encaissé ».
+
+    ┌──────────────────────────────────────────────────────────────────────────┐
+    │ UN TABLEUR NE REND PAS UN RETRAIT : LA SOUS-LIGNE NOMME SA LIGNE.        │
+    │                                                                          │
+    │ Le PDF et le classeur posent la sous-ligne en retrait, sous sa ligne.   │
+    │ Une cellule de CSV ne garde pas les espaces de tête : « Encaissé » y     │
+    │ tombait à plat, entre « Ventes » et « Autres entrées », et se lisait     │
+    │ comme un motif de plus. Le point médian est celui que ce même CSV        │
+    │ emploie déjà dans son cartouche (« USD · Actif »).                       │
+    └──────────────────────────────────────────────────────────────────────────┘
+    """
+    libelle = str(libelle or '').strip()
+    parent = str(parent or '').strip()
+    if not parent:
+        return libelle
+    return f"{parent} · {libelle[:1].lower()}{libelle[1:]}"
+
+
+def entre_dans_les_cumuls(spec, row) -> bool:
+    """
+    Une ligne ordinaire entre dans les cumuls de colonne ; une ligne en relief
+    ou une sous-ligne, jamais : la sous-ligne redit une partie de sa ligne, et
+    la compter ferait apparaître deux fois le même argent dans un total.
+    """
+    return not style_de(spec, row) and not est_detail(spec, row)
+
+
 @dataclass
 class ReportColumn:
     """Une colonne de rapport, décrite une fois pour les deux moteurs."""
@@ -90,6 +144,17 @@ class ReportColumn:
     width: int = 24              # millimètres en PDF, converti pour Excel
     kind: str = KIND_TEXT
     align: str = ''              # vide = déduit du `kind`
+    #: La devise de CETTE colonne, quand chaque devise a la sienne.
+    #:
+    #: ┌──────────────────────────────────────────────────────────────────┐
+    #: │ UNE COLONNE PAR DEVISE, JAMAIS UNE SOMME ENTRE DEVISES.          │
+    #: │                                                                  │
+    #: │ Un tableau de caisse aligne « USD » et « CDF » côte à côte : la │
+    #: │ colonne dit sa monnaie, chaque cellule en prend les décimales et │
+    #: │ le symbole, et son total est légitime puisqu'il ne mêle rien.   │
+    #: │ Elle prime sur `currency_field` (la devise de la LIGNE).        │
+    #: └──────────────────────────────────────────────────────────────────┘
+    currency: str | None = None
 
     @property
     def effective_align(self) -> str:
@@ -133,6 +198,15 @@ class ReportSpec:
     #: francs et des dollars rendrait un nombre qui n'existe pas. Les
     #: sous-totaux par groupe, eux, restent justes.
     grand_total: bool = True
+    #: Nom du champ de ligne portant son STYLE (`STYLE_SECTION`, `STYLE_TOTAL`,
+    #: `STYLE_GRAND_TOTAL`), ou rien pour une ligne ordinaire.
+    #:
+    #: Pour un document dont le constructeur pose lui-même ses intertitres et
+    #: ses totaux (une Synthèse de caisse : report à nouveau, rubriques,
+    #: soldes). Ces lignes sont rendues en gras sur fond, n'entrent dans aucun
+    #: cumul de colonne, et coupent le filtre automatique du classeur : masquer
+    #: des lignes y laisserait des totaux qui ne correspondent plus à rien.
+    style_field: str | None = None
     currency: str = 'CDF'
     landscape_mode: bool = True
     signatures: Sequence[str] = field(default_factory=tuple)
@@ -254,6 +328,21 @@ class DeviseDuDocument:
         """Symbole de la devise de cette ligne, ou celui du document."""
         code = currency_code_for(self.spec, ligne_ou_code)
         return self._meta(code)[1] if code else self.symbole_defaut
+
+    # ⚠ Une colonne porte un CODE de devise, pas une ligne : `currency_code_for`
+    # rendrait None sans `currency_field`, et la colonne « USD » d'un document
+    # tenu en CDF sortirait sans décimales, en silence. D'où ce chemin à part.
+    def decimales_colonne(self, colonne, ligne_ou_code=None) -> int:
+        """Décimales de la devise de la colonne, sinon de la ligne, sinon du document."""
+        if getattr(colonne, 'currency', None):
+            return self._meta(colonne.currency)[0]
+        return self.decimales(ligne_ou_code)
+
+    def symbole_colonne(self, colonne, ligne_ou_code=None) -> str:
+        """Symbole de la devise de la colonne, sinon de la ligne, sinon du document."""
+        if getattr(colonne, 'currency', None):
+            return self._meta(colonne.currency)[1]
+        return self.symbole(ligne_ou_code)
 
 
 def to_decimal(value: Any) -> Decimal | None:
@@ -417,7 +506,7 @@ def render_report_xlsx(spec: ReportSpec) -> io.BytesIO:
 
     devise = DeviseDuDocument(spec)
 
-    def money_format_for(ligne_ou_code=None) -> str:
+    def money_format_for(colonne, ligne_ou_code=None) -> str:
         """
         Le format d'affichage d'un montant, à la devise de SA ligne.
 
@@ -425,11 +514,11 @@ def render_report_xlsx(spec: ReportSpec) -> io.BytesIO:
         les décimales et le symbole de la principale : une dette de 120,75 USD
         s'afficherait « 121 FC » dans un établissement tenu en francs.
         """
-        d = devise.decimales(ligne_ou_code)
+        d = devise.decimales_colonne(colonne, ligne_ou_code)
         # ⚠ Le symbole vient de la BASE, où un administrateur le saisit. Un
         # guillemet droit y refermerait le littéral du format et corromprait le
         # classeur, openpyxl recopiant la chaîne sans la valider.
-        sym = devise.symbole(ligne_ou_code).replace('"', '')
+        sym = devise.symbole_colonne(colonne, ligne_ou_code).replace('"', '')
         return f'#,##0 "{sym}"' if d == 0 else f'#,##0.{"0" * d} "{sym}"'
 
     workbook = Workbook()
@@ -519,14 +608,19 @@ def render_report_xlsx(spec: ReportSpec) -> io.BytesIO:
                 value = raw
             else:
                 value = format_cell(
-                    raw, column.kind, devise.decimales(row)
+                    raw, column.kind, devise.decimales_colonne(column, row)
                 ) or None
 
             cell = sheet.cell(row=row_index, column=position, value=value)
             cell.border = box
-            cell.alignment = Alignment(horizontal=column.effective_align)
+            if position == 1 and est_detail(spec, row):
+                # Une sous-ligne se lit sous sa ligne : en retrait, en sourdine.
+                cell.alignment = Alignment(horizontal='left', indent=2)
+                cell.font = Font(size=9, italic=True, color=MUTED_HEX)
+            else:
+                cell.alignment = Alignment(horizontal=column.effective_align)
             if column.kind == KIND_MONEY:
-                cell.number_format = money_format_for(row)
+                cell.number_format = money_format_for(column, row)
             elif column.kind == KIND_QUANTITY:
                 cell.number_format = '#,##0.###'
             elif column.kind == KIND_DATE:
@@ -558,7 +652,7 @@ def render_report_xlsx(spec: ReportSpec) -> io.BytesIO:
             cell.border = box
             cell.alignment = Alignment(horizontal=column.effective_align)
             if column.key in totals and column.kind == KIND_MONEY:
-                cell.number_format = money_format_for(groupe)
+                cell.number_format = money_format_for(column, groupe)
             elif column.key in totals and column.kind == KIND_QUANTITY:
                 cell.number_format = '#,##0.###'
         row_index += 1
@@ -577,9 +671,16 @@ def render_report_xlsx(spec: ReportSpec) -> io.BytesIO:
             current_group = group_name
             group_totals = {}
             write_data_row({spec.columns[0].key: group_name}, group_fill, bold_row=True)
-        write_data_row(row)
-        _accumulate(grand_totals, row, spec.group_totals)
-        _accumulate(group_totals, row, spec.group_totals)
+        relief = style_de(spec, row)
+        if relief == STYLE_SECTION:
+            write_data_row(row, group_fill, bold_row=True)
+        elif relief:
+            write_data_row(row, total_fill, bold_row=True)
+        else:
+            write_data_row(row)
+        if entre_dans_les_cumuls(spec, row):
+            _accumulate(grand_totals, row, spec.group_totals)
+            _accumulate(group_totals, row, spec.group_totals)
         line_count += 1
         # Suivi de la dernière ligne réellement écrite : les bandeaux de groupe
         # et les sous-totaux décalent la table, un simple compteur de lignes de
@@ -602,7 +703,7 @@ def render_report_xlsx(spec: ReportSpec) -> io.BytesIO:
     # Filtre automatique seulement sur un tableau à plat. Sur un tableau groupé,
     # masquer des lignes laisserait des sous-totaux qui ne correspondent plus à
     # ce qui reste affiché : le lecteur croirait à une incohérence de calcul.
-    if line_count and not spec.group_by:
+    if line_count and not spec.group_by and not spec.style_field:
         sheet.auto_filter.ref = (
             f"A{header_row}:{get_column_letter(column_count)}{last_body_row}"
         )
@@ -667,6 +768,20 @@ def _numbered_canvas_class():
             )
 
     return NumberedCanvas
+
+
+def _largeurs_pdf(columns, usable_width) -> list:
+    """
+    Les largeurs RÉELLES des colonnes : les largeurs déclarées, ramenées à la
+    largeur utile en gardant leurs proportions.
+
+    Extraite pour être éprouvée : un tableau à une colonne par devise grandit
+    avec le nombre de devises, et c'est ici qu'une colonne de montants
+    deviendrait trop étroite pour son nombre - le PDF ne déborde pas, il
+    replie la cellule sur deux lignes.
+    """
+    total = sum(c.width for c in columns) or 1
+    return [usable_width * c.width / total for c in columns]
 
 
 def render_report_pdf(spec: ReportSpec) -> io.BytesIO:
@@ -832,11 +947,12 @@ def render_report_pdf(spec: ReportSpec) -> io.BytesIO:
     # ⚠ Un tableau MULTI-DEVISES ne compte pas dans la devise du document : ses
     # lignes portent chacune la leur, avec ses décimales. Annoncer « Montants
     # en $ » y désignerait la mauvaise monnaie sur la moitié des lignes.
-    mention = (
-        ' &nbsp;•&nbsp; Montants dans la devise de chaque ligne'
-        if getattr(spec, 'currency_field', None)
-        else f" &nbsp;•&nbsp; Montants en {symbol}"
-    )
+    if any(getattr(c, 'currency', None) for c in spec.columns):
+        mention = ' &nbsp;•&nbsp; Montants dans la devise de chaque colonne'
+    elif getattr(spec, 'currency_field', None):
+        mention = ' &nbsp;•&nbsp; Montants dans la devise de chaque ligne'
+    else:
+        mention = f" &nbsp;•&nbsp; Montants en {symbol}"
     title_lines.append(Paragraph(
         f"Généré le {timezone.localtime().strftime('%d/%m/%Y à %H:%M')}"
         + (mention if porte_de_l_argent else ''),
@@ -941,7 +1057,7 @@ def render_report_pdf(spec: ReportSpec) -> io.BytesIO:
             elif column.key in totals:
                 cells.append(styled(
                     format_cell(totals[column.key], column.kind,
-                                devise.decimales(current_group)),
+                                devise.decimales_colonne(column, current_group)),
                     column, strong=True,
                 ))
             else:
@@ -963,13 +1079,28 @@ def render_report_pdf(spec: ReportSpec) -> io.BytesIO:
                                colors.HexColor(f'#{GROUP_BG_HEX}')))
             row_styles.append(('SPAN', (0, len(data) - 1), (-1, len(data) - 1)))
 
-        data.append([
-            styled(format_cell(row.get(c.key), c.kind,
-                                devise.decimales(row)) or '-', c)
+        relief = style_de(spec, row)
+        textes = [
+            # Une colonne de devise reste VIDE où sa monnaie n'a rien : six
+            # tirets sur une ligne en dollars se liraient comme six valeurs.
+            format_cell(row.get(c.key), c.kind, devise.decimales_colonne(c, row))
+            or ('' if getattr(c, 'currency', None) or relief else '-')
             for c in spec.columns
-        ])
-        _accumulate(grand_totals, row, spec.group_totals)
-        _accumulate(group_totals, row, spec.group_totals)
+        ]
+        data.append([styled(t, c, strong=bool(relief)) for t, c in zip(textes, spec.columns)])
+        if est_detail(spec, row):
+            # Une sous-ligne se lit sous sa ligne : son libellé en retrait.
+            row_styles.append(('LEFTPADDING', (0, len(data) - 1), (0, len(data) - 1),
+                               CELL_PAD_X + 4 * mm))
+        if relief:
+            fond = GROUP_BG_HEX if relief == STYLE_SECTION else TOTAL_BG_HEX
+            row_styles.append(('BACKGROUND', (0, len(data) - 1), (-1, len(data) - 1),
+                               colors.HexColor(f'#{fond}')))
+            if relief == STYLE_SECTION and not any(textes[1:]):
+                row_styles.append(('SPAN', (0, len(data) - 1), (-1, len(data) - 1)))
+        if entre_dans_les_cumuls(spec, row):
+            _accumulate(grand_totals, row, spec.group_totals)
+            _accumulate(group_totals, row, spec.group_totals)
         line_count += 1
 
     if spec.group_by and current_group is not None and spec.group_totals:
@@ -980,9 +1111,8 @@ def render_report_pdf(spec: ReportSpec) -> io.BytesIO:
     if line_count == 0:
         story.append(text_block([Paragraph(spec.empty_message, meta_style)]))
     else:
-        total_declared = sum(c.width for c in spec.columns) or 1
-        col_widths = [usable_width * c.width / total_declared for c in spec.columns]
-        table = Table(data, colWidths=col_widths, repeatRows=1)
+        table = Table(data, colWidths=_largeurs_pdf(spec.columns, usable_width),
+                      repeatRows=1)
         # `hAlign` vaut CENTER par défaut : si la somme des largeurs tombait un
         # demi-millimètre sous la largeur utile, tout le tableau se décalerait
         # d'un quart de millimètre sans que rien ne le signale.
@@ -1060,14 +1190,8 @@ def render_report_csv(spec: ReportSpec) -> io.BytesIO:
     """
     Rend le rapport en CSV.
 
-    ┌──────────────────────────────────────────────────────────────────────────┐
-    │ MIROIR STRICT DE `core/src/report/csv.ts`.                              │
-    │                                                                          │
-    │ Le paquet partagé produit déjà ce fichier côté client pour les documents │
-    │ hors ligne du terminal. Les deux doivent rendre le MÊME contenu, sinon   │
-    │ un même rapport donne deux fichiers selon d'où on l'a demandé : même     │
-    │ séparateur, même BOM, mêmes fins de ligne, même ordre de sections.       │
-    └──────────────────────────────────────────────────────────────────────────┘
+    Le paquet partagé (`@vente-facile/core`) ne rend plus de CSV depuis que
+    les documents A4 sont fabriqués ici : ce moteur est le seul.
 
     Les cellules passent par le MÊME `format_cell` que le PDF et le classeur :
     un montant ne peut donc pas s'écrire de trois façons dans les trois fichiers
@@ -1112,6 +1236,9 @@ def render_report_csv(spec: ReportSpec) -> io.BytesIO:
     grand_totals: dict = {}
     current_group = None
     empty = True
+    # La dernière ligne qui n'est pas une sous-ligne : c'est elle que la
+    # sous-ligne détaille, et elle se nomme devant son libellé.
+    parent = None
 
     # ⚠ Une ligne de sous-total SANS colonne sommable est une bande VIDE. Sur
     # une fiche de comptage à remplir au stylo, elle n'ajoute que du bruit
@@ -1119,9 +1246,8 @@ def render_report_csv(spec: ReportSpec) -> io.BytesIO:
     # colonnes sont déclarées sommables.
     def ligne_de_totaux(label: str, cumuls: dict, groupe=None) -> None:
         """Une ligne de total, aux MÊMES colonnes que les deux autres moteurs."""
-        decimales = devise.decimales(groupe)
         ligne(label, *(
-            format_cell(cumuls.get(c.key), c.kind, decimales)
+            format_cell(cumuls.get(c.key), c.kind, devise.decimales_colonne(c, groupe))
             if c.key in group_totals else ''
             for c in columns[1:]
         ))
@@ -1135,13 +1261,21 @@ def render_report_csv(spec: ReportSpec) -> io.BytesIO:
             totals = {}
             ligne(f"{spec.group_label or 'Groupe'} : {group}")
 
-        if group_totals:
+        # Une ligne en relief (intertitre, total posé par le constructeur)
+        # s'écrit comme les autres : son libellé porte le sens. Elle n'entre
+        # dans aucun cumul, pas plus qu'une sous-ligne.
+        if group_totals and entre_dans_les_cumuls(spec, row):
             _accumulate(totals, row, group_totals)
             _accumulate(grand_totals, row, group_totals)
-        ligne(*(
-            format_cell(row.get(c.key), c.kind, devise.decimales(row))
+        cellules = [
+            format_cell(row.get(c.key), c.kind, devise.decimales_colonne(c, row))
             for c in columns
-        ))
+        ]
+        if est_detail(spec, row):
+            cellules[0] = libelle_de_sous_ligne(parent, cellules[0])
+        else:
+            parent = cellules[0]
+        ligne(*cellules)
 
     if empty:
         ligne(spec.empty_message)
