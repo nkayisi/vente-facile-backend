@@ -11,6 +11,8 @@ from django.conf import settings
 from django.core.validators import MinValueValidator
 from apps.core.models import TenantModel
 
+from . import natures
+
 
 # =============================================================================
 # CATÉGORIES D'ENTRÉES
@@ -61,6 +63,22 @@ class ExpenseCategory(TenantModel):
     color = models.CharField(max_length=7, default='#6B7280')
     icon = models.CharField(max_length=50, blank=True)
     is_active = models.BooleanField(default=True)
+    # La nature décide si une sortie de cette catégorie réduit le bénéfice net :
+    # seule une CHARGE le fait. Voir `apps/cashbook/natures.py`.
+    nature = models.CharField(
+        max_length=20,
+        choices=natures.CHOIX,
+        default=natures.CHARGE,
+    )
+    # Une nature PROPOSÉE d'après le nom, que le propriétaire confirme ou
+    # écarte. Nulle quand il n'y a rien à lui demander ; toute écriture
+    # explicite de `nature` l'efface.
+    nature_proposee = models.CharField(
+        max_length=20,
+        choices=natures.CHOIX,
+        null=True,
+        blank=True,
+    )
     budget_monthly = models.DecimalField(
         max_digits=15,
         decimal_places=2,

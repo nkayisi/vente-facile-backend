@@ -37,6 +37,8 @@ from django.db.migrations.questioner import NonInteractiveMigrationQuestioner
 from django.db.migrations.state import ProjectState
 from django.utils import translation
 
+from apps.core.accord import compte
+
 ERREUR = 'ERREUR'
 AVERTISSEMENT = 'AVERTISSEMENT'
 OK = 'OK'
@@ -59,7 +61,7 @@ def migrations_en_attente():
     plan = executor.migration_plan(executor.loader.graph.leaf_nodes())
     if plan:
         noms = ', '.join(f'{m.app_label}.{m.name}' for m, _arriere in plan)
-        return [Constat(ERREUR, 'migrations', f"{len(plan)} migration(s) non appliquée(s) : {noms}")]
+        return [Constat(ERREUR, 'migrations', f"{compte(len(plan), 'migration non appliquée', 'migrations non appliquées')} : {noms}")]
     return [Constat(OK, 'migrations', "Toutes les migrations sont appliquées.")]
 
 
@@ -120,7 +122,7 @@ def administrateurs():
     if sans_profil:
         constats.append(Constat(
             ERREUR, 'administrateurs',
-            f"{len(sans_profil)} compte(s) is_staff sans profil d'administration "
+            f"{compte(len(sans_profil), 'compte', 'comptes')} is_staff sans profil d'administration "
             f"(refusés partout) : {', '.join(sans_profil)}",
         ))
 
@@ -158,8 +160,9 @@ def administrateurs():
         ).count()
         constats.append(Constat(
             OK, 'administrateurs',
-            f"{actifs} administrateur(s) actif(s), dont {super_admins} super-admin ; "
-            f"{capables} compte(s) peuvent nommer.",
+            f"{compte(actifs, 'administrateur actif', 'administrateurs actifs')}, "
+            f"dont {super_admins} super-admin ; "
+            f"{compte(capables, 'compte peut', 'comptes peuvent')} nommer.",
         ))
     return constats
 
@@ -221,10 +224,6 @@ def configuration():
     return constats
 
 
-def _compte(n, singulier, pluriel):
-    return f"{n} {singulier if n < 2 else pluriel}"
-
-
 def stocks_negatifs():
     """
     Un rayon négatif ne vend plus rien : toute sortie y est refusée.
@@ -240,7 +239,7 @@ def stocks_negatifs():
         return [Constat(OK, 'stock', "Aucun rayon négatif.")]
     return [Constat(
         AVERTISSEMENT, 'stock',
-        f"{_compte(n, 'rayon négatif', 'rayons négatifs')} : plus aucune sortie n'y "
+        f"{compte(n, 'rayon négatif', 'rayons négatifs')} : plus aucune sortie n'y "
         "passe. Lancez `reparer_stocks_negatifs`.",
     )]
 
@@ -264,7 +263,7 @@ def entrepots_principaux():
         return [Constat(OK, 'entrepôts', "Chaque établissement a un entrepôt principal actif.")]
     return [Constat(
         AVERTISSEMENT, 'entrepôts',
-        f"{_compte(n, 'établissement', 'établissements')} sans entrepôt principal actif : "
+        f"{compte(n, 'établissement', 'établissements')} sans entrepôt principal actif : "
         "un membre nouveau y naîtrait sans entrepôt. Au propriétaire d'en désigner un.",
     )]
 
@@ -302,13 +301,13 @@ def membres_sans_entrepot():
     if sans:
         constats.append(Constat(
             AVERTISSEMENT, 'membres',
-            f"{_compte(sans, 'membre', 'membres')} sans aucun entrepôt : "
+            f"{compte(sans, 'membre', 'membres')} sans aucun entrepôt : "
             "lancez `reparer_membres_sans_entrepot`.",
         ))
     if fermes:
         constats.append(Constat(
             AVERTISSEMENT, 'membres',
-            f"{_compte(fermes, 'membre', 'membres')} affecté{'' if fermes < 2 else 's'} "
+            f"{compte(fermes, 'membre', 'membres')} affecté{'' if fermes < 2 else 's'} "
             "seulement à des entrepôts désactivés : au propriétaire de les affecter ailleurs.",
         ))
     return constats
@@ -336,8 +335,45 @@ def ventes_sans_sortie_de_stock():
         return [Constat(OK, 'ventes', "Toute vente émise a sorti son stock.")]
     return [Constat(
         AVERTISSEMENT, 'ventes',
-        f"{_compte(n, 'vente émise', 'ventes émises')} sans sortie de stock : "
+        f"{compte(n, 'vente émise', 'ventes émises')} sans sortie de stock : "
         "lancez `rattraper_stock_ventes --dry-run`, puis sans l'option.",
+    )]
+
+
+def depenses_payees_sans_sortie():
+    """
+    Une dépense payée dont aucune sortie de caisse ne subsiste n'entre pas au
+    bénéfice net : il lit les SORTIES de caisse (`apps/reports/benefice.py`),
+    seul endroit où le jour du paiement est sûr.
+
+    Le chemin de paiement crée toujours sa sortie ; une dépense écrite à la main
+    (admin Django, commande) peut ne pas en avoir. Le constat le dit plutôt que
+    de laisser un bénéfice net plus haut qu'il ne devrait.
+    """
+    from apps.cashbook.models import Expense
+
+    n = Expense.objects.filter(status='paid').exclude(cash_movements__is_cancelled=False).count()
+    if not n:
+        return [Constat(OK, 'dépenses', "Toute dépense payée a sa sortie de caisse.")]
+    return [Constat(
+        AVERTISSEMENT, 'dépenses',
+        f"{compte(n, 'dépense payée', 'dépenses payées')} sans sortie de caisse : "
+        "elles ne sont pas retirées du bénéfice net.",
+    )]
+
+
+def categories_a_confirmer():
+    """Les natures proposées que le propriétaire n'a pas encore tranchées."""
+    from apps.cashbook.models import ExpenseCategory
+
+    n = ExpenseCategory.objects.filter(nature_proposee__isnull=False).count()
+    if not n:
+        return [Constat(OK, 'catégories', "Aucune nature de catégorie à confirmer.")]
+    return [Constat(
+        AVERTISSEMENT, 'catégories',
+        f"{compte(n, 'catégorie de dépense', 'catégories de dépense')} dont la nature "
+        "attend la réponse du propriétaire (bandeau des catégories) : d'ici là, "
+        "elles restent des charges et réduisent le bénéfice net.",
     )]
 
 
@@ -351,6 +387,8 @@ VERIFICATIONS = (
     entrepots_principaux,
     membres_sans_entrepot,
     ventes_sans_sortie_de_stock,
+    depenses_payees_sans_sortie,
+    categories_a_confirmer,
 )
 
 
@@ -381,6 +419,6 @@ class Command(BaseCommand):
         erreurs = [c for c in constats if c.niveau == ERREUR]
         if erreurs:
             raise CommandError(
-                f"{len(erreurs)} erreur(s) : ne pas ouvrir le trafic sur cette version."
+                f"{compte(len(erreurs), 'erreur', 'erreurs')} : ne pas ouvrir le trafic sur cette version."
             )
         self.stdout.write(self.style.SUCCESS("Déploiement conforme."))

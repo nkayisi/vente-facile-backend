@@ -15,6 +15,7 @@ from decimal import Decimal
 from django.db import transaction
 from django.utils import timezone
 
+from apps.core.clock import maintenant
 from apps.core.exceptions import StockInsuffisant
 from apps.inventory.verrous import exiger_hors_inventaire
 
@@ -51,7 +52,10 @@ def approve_return(sale_return, user):
 
         sale_return.status = 'completed'
         sale_return.approved_by = user
-        sale_return.approved_at = timezone.now()
+        # L'heure de l'ACTE, jamais celle du rejeu : approuvé hors ligne et poussé
+        # le lendemain, un retour daté de la synchronisation tomberait au mauvais
+        # jour du bénéfice, qui le compte au jour du retour.
+        sale_return.approved_at = maintenant()
         sale_return.save()
 
         sale = sale_return.original_sale

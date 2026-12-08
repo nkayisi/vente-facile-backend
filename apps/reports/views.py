@@ -18,6 +18,7 @@ from django.db.models import (
     When,
     Value,
     DateField,
+    Prefetch,
 )
 from django.db.models.functions import (
     Cast, Coalesce, TruncDate, TruncWeek, TruncMonth, TruncHour,
@@ -33,6 +34,7 @@ from apps.core.api_mixins import ActionPaginationMixin, ExportResponseMixin
 from apps.core.api_permissions import IsTenantMember, HasActiveSubscription, HasPermission
 from apps.core.warehouse_scope import (
     LECTURE,
+    auteur_borne,
     borner_visibilite,
     entrepots_du_perimetre,
     etendue_de_la_requete,
@@ -42,8 +44,7 @@ from apps.core.warehouse_scope import (
     get_membership_for_request,
 )
 from apps.organizations.models import OrganizationMembership
-from apps.sales.models import Sale, SaleItem, Payment
-from apps.sales.profit_allocation import allocated_line_ht_revenues_for_sale, effective_unit_cost
+from apps.sales.models import Sale, SaleItem, SaleReturn, Payment
 from apps.products.models import Product
 from apps.inventory.models import Stock, StockBatch, Warehouse
 from apps.inventory.packaging import PackagingProfile, PackagingService
@@ -65,6 +66,7 @@ from apps.cashbook.services import (
     primary_sum,
 )
 
+from . import benefice
 from .models import ReportTemplate, SavedReport, Dashboard
 from .serializers import (
     ReportTemplateSerializer,
@@ -912,6 +914,13 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         ferait que la somme des lignes dépasse le total. Il est donc compté
         dans le TOTAL seulement, et l'écart se lit.
 
+        ⚠ UN LECTEUR BORNÉ NE COMPTE QUE CE QUI DÉRIVE DANS SES ENTREPÔTS, charges
+        et caisse. Le périmètre de caisse est un OU des trois chemins : une
+        dépense de A payée au tiroir de B le passe pour un gérant de B, mais elle
+        dérive en A. Sans la borne, elle entrait dans son total et ressortait sous
+        « Sans entrepôt ». Seul un lecteur non borné a donc un écart, et il ne
+        porte que l'établissement.
+
         Tout est en devise PRINCIPALE, au taux FIGÉ sur chaque pièce : un
         rapport dont les chiffres d'hier bougent avec le cours n'est pas
         relisable. C'est la convention de tout `apps/reports/`.
@@ -950,37 +959,44 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         depots = list(depots.order_by('name').values('id', 'name', 'code'))
 
         # --- Ventes, par entrepôt ---------------------------------------------
-        ventes = self._scope_sales(
-            Sale.objects.filter(
-                organization=org,
-                status__in=['completed', 'partially_paid'],
-                sale_date__date__gte=start_date,
-                sale_date__date__lte=end_date,
-            ),
-            request,
-        )
+        # « Ventes » reste le FACTURÉ TTC : c'est ce que le marchand compare à
+        # son tiroir. Le bénéfice, lui, part du CA HORS TAXE (module `benefice`).
+        ventes = self._ventes_du_benefice(request, org, start_date, end_date)
         par_vente = {
             r['warehouse_id']: r
-            for r in ventes.values('warehouse_id').annotate(
-                n=Count('id'), total=primary_sum('total')
+            for r in ventes.order_by().values('warehouse_id').annotate(
+                n=Count('id'), total=primary_sum('total'),
+                ca_ht=Coalesce(Sum(benefice.ca_ht_de_vente_expr()), Decimal('0'),
+                               output_field=DecimalField(max_digits=24, decimal_places=6)),
             )
         }
-
-        # --- Dépenses, par entrepôt -------------------------------------------
-        depenses = self._scope_expenses(
-            Expense.objects.filter(
-                organization=org,
-                expense_date__gte=start_date,
-                expense_date__lte=end_date,
-            ),
-            request,
+        par_cout = {
+            r['sale__warehouse_id']: r['cout']
+            for r in SaleItem.objects.filter(sale__in=ventes.order_by().values('id'))
+            .order_by().values('sale__warehouse_id').annotate(
+                cout=Coalesce(Sum(benefice.cout_de_ligne_expr()), Decimal('0'),
+                              output_field=DecimalField(max_digits=24, decimal_places=6)),
+            )
+        }
+        retours = benefice.detail_des_retours(
+            self._retours_du_benefice(request, org, start_date, end_date)
         )
-        par_depense = {
-            r['warehouse_id']: r
-            for r in depenses.values('warehouse_id').annotate(
-                n=Count('id'), total=primary_sum('amount')
-            )
-        }
+
+        # --- Charges, par entrepôt DÉRIVÉ -------------------------------------
+        # ┌──────────────────────────────────────────────────────────────────┐
+        # │ LE « RÉSULTAT » RETIRAIT TOUTE DÉPENSE, BROUILLON COMPRIS.        │
+        # │                                                                  │
+        # │ Il valait ventes TTC moins TOUTES les dépenses de la période,    │
+        # │ sans filtre de statut et sans le coût des articles vendus : une  │
+        # │ dépense à peine saisie, rejetée ou annulée le faisait baisser.   │
+        # │ C'est ce que les marchands ont vu. Il vaut désormais le bénéfice │
+        # │ NET : brut moins les CHARGES payées (sorties de caisse de nature │
+        # │ « charge »), par l'entrepôt dérivé.                              │
+        # └──────────────────────────────────────────────────────────────────┘
+        motif = self._net_indisponible(request)
+        charges_de = {} if motif else benefice.charges_par_entrepot(
+            self._sorties_du_benefice(request, org, start_date, end_date)
+        )
 
         # --- Caisse, par entrepôt DÉRIVÉ --------------------------------------
         mouvements = self._scope_cash_movements(
@@ -991,13 +1007,11 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 movement_date__date__lte=end_date,
             ),
             request,
-        ).annotate(
-            depot=Coalesce(
-                'sale__warehouse_id',
-                'expense__warehouse_id',
-                'session__register__warehouse_id',
-            )
-        )
+        ).annotate(depot=benefice.depot_derive_expr())
+        # Même borne que les charges : les colonnes Caisse retombent sur la somme
+        # des lignes, et « Sans entrepôt » ne porte que l'établissement.
+        if wh_ids is not None:
+            mouvements = mouvements.filter(depot__in=wh_ids)
         par_caisse = {}
         for r in mouvements.values('depot', 'direction').annotate(
             total=primary_sum('amount')
@@ -1028,38 +1042,53 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             .annotate(v=Sum(Stock.total_value_expression()))
         }
 
-        def sou(v):
-            return (v or Decimal('0')).quantize(Decimal('0.01'))
+        sou = benefice.sou
+
+        def brut_de(ca_ht, cout, retour):
+            return sou(ca_ht) - sou(cout) - retour.get('ca_ht', Decimal('0')) + retour.get('cout_remis', Decimal('0'))
 
         lignes = []
         for d in depots:
             wid = d['id']
             v = par_vente.get(wid, {})
-            e = par_depense.get(wid, {})
             c = par_caisse.get(wid, {})
             entrees = c.get('in', Decimal('0'))
             sorties = c.get('out', Decimal('0'))
+            gross = brut_de(v.get('ca_ht'), par_cout.get(wid), retours.par_entrepot.get(wid, {}))
+            ch_total, ch_nombre = charges_de.get(wid, (Decimal('0'), 0))
+            net = None if motif else gross - ch_total
             lignes.append({
                 'warehouse_id': str(wid),
                 'warehouse_name': d['name'],
                 'warehouse_code': d['code'],
                 'sales_count': v.get('n', 0),
                 'sales_total': sou(v.get('total')),
-                'expenses_count': e.get('n', 0),
-                'expenses_total': sou(e.get('total')),
+                'gross_profit': gross,
+                'charges_count': None if motif else ch_nombre,
+                'charges_total': None if motif else ch_total,
+                # Les noms d'origine, pour les terminaux en service : ils les
+                # affichent sous « Dépenses » et « Résultat ». Ils valent
+                # désormais les CHARGES payées et le bénéfice NET.
+                'expenses_count': None if motif else ch_nombre,
+                'expenses_total': None if motif else ch_total,
                 'cash_in': sou(entrees),
                 'cash_out': sou(sorties),
                 'cash_net': sou(entrees - sorties),
                 'stock_value': sou(par_stock.get(wid)),
-                'result': sou((v.get('total') or Decimal('0')) - (e.get('total') or Decimal('0'))),
+                'net_profit': net,
+                'result': net,
             })
 
         # Le TOTAL porte aussi ce qui n'est rattaché à aucun dépôt : ventes
-        # anciennes sans entrepôt, dépenses d'établissement, apports sans
-        # tiroir. La somme des lignes est donc inférieure au total, et c'est
-        # cet écart qui dit qu'il existe des opérations d'établissement.
+        # anciennes sans entrepôt, charges d'établissement (loyer, salaires),
+        # apports sans tiroir. La somme des lignes est donc inférieure au total,
+        # et c'est cet écart qui dit qu'il existe des opérations d'établissement.
+        chiffres = benefice.chiffres_des_ventes(ventes)
         total_ventes = ventes.aggregate(n=Count('id'), total=primary_sum('total'))
-        total_depenses = depenses.aggregate(n=Count('id'), total=primary_sum('amount'))
+        gross_total = benefice.brut(chiffres, retours)['brut']
+        ch_total = sum((t for t, _ in charges_de.values()), Decimal('0'))
+        ch_nombre = sum((n for _, n in charges_de.values()), 0)
+        net_total = None if motif else gross_total - ch_total
         total_caisse = {
             r['direction']: r['total'] or Decimal('0')
             for r in mouvements.values('direction').annotate(total=primary_sum('amount'))
@@ -1070,16 +1099,18 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         return lignes, {
             'sales_count': total_ventes['n'],
             'sales_total': sou(total_ventes['total']),
-            'expenses_count': total_depenses['n'],
-            'expenses_total': sou(total_depenses['total']),
+            'gross_profit': gross_total,
+            'charges_count': None if motif else ch_nombre,
+            'charges_total': None if motif else ch_total,
+            'expenses_count': None if motif else ch_nombre,
+            'expenses_total': None if motif else ch_total,
             'cash_in': sou(t_in),
             'cash_out': sou(t_out),
             'cash_net': sou(t_in - t_out),
             'stock_value': sou(sum(par_stock.values(), Decimal('0'))),
-            'result': sou(
-                (total_ventes['total'] or Decimal('0'))
-                - (total_depenses['total'] or Decimal('0'))
-            ),
+            'net_profit': net_total,
+            'result': net_total,
+            'net_profit_unavailable_reason': motif,
         }
 
     @action(detail=False, methods=['get'])
@@ -1127,7 +1158,7 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 organization=org,
                 sale_date__date__gte=start_date,
                 sale_date__date__lte=end_date,
-                status__in=['completed', 'partially_paid']
+                status__in=benefice.STATUTS_VENDUS
             ),
             request,
         )
@@ -1184,7 +1215,7 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 sale__organization=org,
                 sale__sale_date__date__gte=start_date,
                 sale__sale_date__date__lte=end_date,
-                sale__status__in=['completed', 'partially_paid']
+                sale__status__in=benefice.STATUTS_VENDUS
             ),
             request,
         ).select_related('product__category')
@@ -1193,7 +1224,9 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             'product__category__id',
             'product__category__name'
         ).annotate(
-            total_revenue=primary_sum('total', rate='sale__exchange_rate'),
+            # Le taux de la LIGNE : `SaleItem.total` est libellé dans
+            # `price_currency`, pas forcément dans la devise de la vente.
+            total_revenue=primary_sum('total', rate=benefice.taux_de_ligne_expr()),
             quantity_sold=Coalesce(Sum('quantity'), Decimal('0'), output_field=DecimalField())
         ).order_by('-total_revenue')
         
@@ -1336,7 +1369,7 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 sale__organization=org,
                 sale__sale_date__date__gte=start_date,
                 sale__sale_date__date__lte=end_date,
-                sale__status__in=['completed', 'partially_paid']
+                sale__status__in=benefice.STATUTS_VENDUS
             ),
             request,
         ).select_related('product')
@@ -1363,7 +1396,9 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 Sum(F('package_quantity') * F('packaging_factor')),
                 Decimal('0'), output_field=DecimalField(),
             ),
-            total_revenue=primary_sum('total', rate='sale__exchange_rate')
+            # Le taux de la LIGNE : `SaleItem.total` est libellé dans
+            # `price_currency`, pas forcément dans la devise de la vente.
+            total_revenue=primary_sum('total', rate=benefice.taux_de_ligne_expr())
         ).order_by('-quantity_sold')
 
         return data
@@ -1400,7 +1435,7 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 organization=org,
                 sale_date__date__gte=start_date,
                 sale_date__date__lte=end_date,
-                status__in=['completed', 'partially_paid'],
+                status__in=benefice.STATUTS_VENDUS,
                 customer__isnull=False
             ),
             request,
@@ -1478,9 +1513,13 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         fichier qui ne porterait que les vingt lignes affichées mentirait sur
         son propre contenu, sous un en-tête qui annonce le total.
         """
+        # Un mouvement ANNULÉ n'a pas bougé le tiroir : le compter dans un flux
+        # le ferait sortir deux fois, une fois au départ et une fois à sa
+        # contrepassation. Le solde du même rapport, lui, l'écartait déjà.
         movements = self._scope_cash_movements(
             CashMovement.objects.filter(
                 organization=org,
+                is_cancelled=False,
                 movement_date__date__gte=start_date,
                 movement_date__date__lte=end_date
             ),
@@ -1678,7 +1717,7 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         if request is not None:
             sales = self._scope_sales(sales, request)
         
-        completed_sales = sales.filter(status__in=['completed', 'partially_paid'])
+        completed_sales = sales.filter(status__in=benefice.STATUTS_VENDUS)
         
         total_sales = completed_sales.aggregate(total=primary_sum('total'))['total']
         
@@ -1697,7 +1736,7 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             organization=org,
             sale_date__date__gte=prev_start,
             sale_date__date__lte=prev_end,
-            status__in=['completed', 'partially_paid']
+            status__in=benefice.STATUTS_VENDUS
         )
         if request is not None:
             prev_sales = self._scope_sales(prev_sales, request)
@@ -1795,8 +1834,11 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
     
     def _get_cashbook_stats(self, org, start_date, end_date, request=None):
         """Calcule les statistiques de la caisse (filtrées par périmètre warehouse)."""
+        # Mouvements annulés écartés, comme le solde juste en dessous : sinon les
+        # entrées et les sorties de la période ne retombaient pas sur lui.
         movements = CashMovement.objects.filter(
             organization=org,
+            is_cancelled=False,
             movement_date__date__gte=start_date,
             movement_date__date__lte=end_date
         )
@@ -1804,7 +1846,10 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             movements = self._scope_cash_movements(movements, request)
         
         # Convertis en devise principale (montant × taux) : sans cela, une
-        # dépense de 10 USD comptait pour 10 CDF.
+        # sortie de 10 USD comptait pour 10 CDF. ⚠ `total_expenses` est le nom
+        # d'origine du champ et désigne TOUTES les sorties de caisse (achats
+        # fournisseurs, monnaie rendue, retraits compris), jamais les charges :
+        # les écrans l'appellent « Sorties de caisse ».
         totals = movements.aggregate(
             income=primary_sum('amount', filter=Q(direction='in')),
             expenses=primary_sum('amount', filter=Q(direction='out')),
@@ -1950,7 +1995,7 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             Sale.objects.filter(
                 organization=org,
                 sale_date__date=report_date,
-                status__in=['completed', 'partially_paid']
+                status__in=benefice.STATUTS_VENDUS
             ),
             request,
         )
@@ -2086,93 +2131,147 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
     # BÉNÉFICES ET MARGES
     # ========================================================================
     
-    def _profit_margins_data(self, request, org, start_date, end_date):
-        """Bénéfices et marges globaux. Déjà sur la période entière."""
-        # Ventes complétées
-        sales = self._scope_sales(
+    # ── Le bénéfice : les quatre lectures du module `benefice` ─────────────
+    #
+    # Le module reçoit des querysets DÉJÀ bornés : c'est ici, et nulle part
+    # ailleurs, que le périmètre du lecteur s'applique.
+
+    def _ventes_du_benefice(self, request, org, start_date, end_date):
+        """Toute vente émise de la fenêtre, crédit compris, dans le périmètre."""
+        return self._scope_sales(
             Sale.objects.filter(
                 organization=org,
                 sale_date__date__gte=start_date,
                 sale_date__date__lte=end_date,
-                status__in=['completed', 'partially_paid']
+                status__in=benefice.STATUTS_VENDUS,
             ),
             request,
         )
-        
-        # ┌──────────────────────────────────────────────────────────────────┐
-        # │ LE BÉNÉFICE SE LIT EN DEVISE PRINCIPALE, DES DEUX CÔTÉS.         │
-        # │                                                                  │
-        # │ Ce rapport retranchait des dépenses CONVERTIES (`primary_sum`,   │
-        # │ plus bas) d'un chiffre d'affaires BRUT, et le commentaire d'à     │
-        # │ côté affirmait pourtant que les deux étaient « en principale ».   │
-        # │ Sur un établissement qui facture en francs et en dollars, le      │
-        # │ chiffre d'affaires ajoutait 107 000 à 50 : le bénéfice net qui en │
-        # │ sortait n'avait aucun sens, et rien ne le signalait.              │
-        # │                                                                  │
-        # │ LE COÛT, LUI, RESTE BRUT, et c'est correct : `cost_price` vient   │
-        # │ du catalogue, qui n'a pas de devise, donc il est DÉJÀ en          │
-        # │ principale. Le convertir au taux de sa vente diviserait le coût   │
-        # │ d'une vente en francs par deux mille huit cents, et la marge      │
-        # │ passerait de 40 % à 100 %. Un test l'épingle explicitement.       │
-        # └──────────────────────────────────────────────────────────────────┘
-        #
-        # CA HT net (toutes remises), cohérent avec sale.total = subtotal - discount_amount + tax
-        revenue_expr = ExpressionWrapper(
-            (F('subtotal') - F('discount_amount')) * F('exchange_rate'),
-            output_field=DecimalField(max_digits=24, decimal_places=6),
-        )
-        total_revenue = sales.aggregate(
-            total=Coalesce(Sum(revenue_expr), Decimal('0'), output_field=DecimalField(max_digits=24, decimal_places=6))
-        )['total']
-        total_revenue = (total_revenue or Decimal('0')).quantize(Decimal('0.01'))
 
-        # CMV : coût ligne (FIFO) si > 0, sinon coût produit
-        cost_unit = Case(
-            When(cost_price__gt=0, then=F('cost_price')),
-            default=Coalesce(F('product__cost_price'), Value(Decimal('0'))),
-            output_field=DecimalField(max_digits=15, decimal_places=2),
-        )
-        line_cmv = ExpressionWrapper(
-            F('quantity') * cost_unit,
-            output_field=DecimalField(max_digits=24, decimal_places=6),
-        )
-        total_cost = SaleItem.objects.filter(sale__in=sales).aggregate(
-            tc=Coalesce(Sum(line_cmv), Decimal('0'), output_field=DecimalField(max_digits=24, decimal_places=6))
-        )['tc']
-        total_cost = (total_cost or Decimal('0')).quantize(Decimal('0.01'))
-        
-        # Bénéfice brut
-        gross_profit = total_revenue - total_cost
-        gross_margin = (gross_profit / total_revenue * 100) if total_revenue > 0 else Decimal('0')
-        
-        # Dépenses de la période, converties en devise principale (montant × taux)
-        # pour être soustraites d'un chiffre d'affaires lui aussi en principale,
-        # ce qu'il est désormais.
-        expenses = self._scope_expenses(
-            Expense.objects.filter(
-                organization=org,
-                expense_date__gte=start_date,
-                expense_date__lte=end_date,
-                status='paid'
-            ),
+    def _retours_du_benefice(self, request, org, start_date, end_date):
+        """
+        Les retours approuvés de la fenêtre, sur les ventes LISIBLES.
+
+        ⚠ Par la vente d'origine, jamais par l'auteur du retour : la part que
+        retire un retour est celle d'une vente comptée dans le brut. Un retour
+        saisi par le gérant sur la vente d'un caissier réduit le brut de ce
+        caissier. Et une vente annulée après coup n'est plus vendue : son retour
+        ne se retire pas une seconde fois.
+        """
+        lisibles = self._scope_sales(
+            Sale.objects.filter(organization=org, status__in=benefice.STATUTS_VENDUS),
             request,
-        ).aggregate(total=primary_sum('amount'))['total']
-        
-        # Bénéfice net
-        net_profit = gross_profit - expenses
-        net_margin = (net_profit / total_revenue * 100) if total_revenue > 0 else Decimal('0')
-        
-        data = {
-            'total_revenue': total_revenue,
-            'total_cost': total_cost,
-            'gross_profit': gross_profit,
-            'gross_margin_percentage': round(gross_margin, 2),
-            'total_expenses': expenses,
-            'net_profit': net_profit,
-            'net_margin_percentage': round(net_margin, 2),
+        )
+        return benefice.retours_de_la_fenetre(
+            SaleReturn.objects.filter(
+                organization=org, original_sale__in=lisibles.order_by().values('id'),
+            ),
+            start_date, end_date,
+        )
+
+    def _sorties_du_benefice(self, request, org, start_date, end_date, *, filtre_entrepot=True):
+        """
+        Les sorties de caisse de la fenêtre, au périmètre STRICT du livre de caisse.
+
+        L'entrepôt choisi se lit sur l'entrepôt DÉRIVÉ (vente, dépense, caisse),
+        jamais par un OU des trois chemins : une dépense de A payée au tiroir de
+        B compterait dans les deux. L'utilisateur choisi, lui, ne s'applique
+        pas : une charge n'appartient pas à un vendeur (le net n'est alors pas
+        calculé, voir `_net_indisponible`).
+        """
+        qs = filter_cash_movement_queryset(
+            CashMovement.objects.filter(organization=org),
+            get_membership_for_request(request), nature=LECTURE,
+            etendue=etendue_de_la_requete(request),
+        )
+        qs = benefice.sorties_de_la_fenetre(qs, start_date, end_date)
+        # Un lecteur borné ne compte que les charges qui DÉRIVENT dans ses
+        # entrepôts : une dépense de A payée à son tiroir est une charge de A.
+        lisibles = self._accessible_warehouse_ids(request)
+        if lisibles is not None:
+            qs = benefice.borner_au_depot_derive(qs, lisibles)
+        wid, _ = self._perimetre_voulu(request)
+        if wid and filtre_entrepot:
+            qs = benefice.filtrer_sur_entrepot(qs, wid)
+        return qs
+
+    def _net_indisponible(self, request):
+        """Le motif pour lequel le net ne se calcule pas, ou None."""
+        _, uid = self._perimetre_voulu(request)
+        if uid:
+            return benefice.NET_POUR_UN_VENDEUR
+        membership = get_membership_for_request(request)
+        if membership is not None and auteur_borne(
+            membership, LECTURE, etendue_de_la_requete(request)
+        ):
+            return benefice.NET_SUR_SES_VENTES
+        return None
+
+    def _voit_les_charges_d_etablissement(self, request):
+        """Un rôle borné à ses entrepôts ne voit pas le loyer ni les salaires."""
+        membership = get_membership_for_request(request)
+        return membership is None or entrepots_du_perimetre(
+            membership, LECTURE, etendue_de_la_requete(request)
+        ) is None
+
+    def _profit_margins_data(self, request, org, start_date, end_date):
+        """
+        Le bénéfice brut et le bénéfice net de la fenêtre, avec leur détail.
+
+        Les noms d'origine (`total_revenue`, `total_cost`, `gross_profit`,
+        `total_expenses`, `net_profit`) gardent leur place pour les terminaux
+        déjà en service, avec leur sens corrigé : CA et coût NETS des retours,
+        `total_expenses` = les seules CHARGES.
+        """
+        chiffres = benefice.chiffres_des_ventes(
+            self._ventes_du_benefice(request, org, start_date, end_date)
+        )
+        retours = benefice.detail_des_retours(
+            self._retours_du_benefice(request, org, start_date, end_date)
+        )
+        b = benefice.brut(chiffres, retours)
+
+        motif = self._net_indisponible(request)
+        # Sans net, aucune charge à lire : les deux requêtes seraient jetées.
+        detail = None if motif else benefice.charges(
+            self._sorties_du_benefice(request, org, start_date, end_date)
+        )
+        charges_total = None if motif else detail['total']
+        n = None if motif else benefice.net(b['brut'], detail['total'], b['ca_net'])
+
+        non_reparties = None
+        wid, _ = self._perimetre_voulu(request)
+        if wid and not motif and self._voit_les_charges_d_etablissement(request):
+            par_depot = benefice.charges_par_entrepot(self._sorties_du_benefice(
+                request, org, start_date, end_date, filtre_entrepot=False,
+            ))
+            non_reparties = par_depot.get(None, (benefice.ZERO, 0))[0]
+
+        return {
+            'currency': CurrencyService.primary_code(org),
+            'total_revenue': b['ca_net'],
+            'total_cost': b['cout_net'],
+            'gross_profit': b['brut'],
+            'gross_margin_percentage': b['marge_brute'],
+            'sales_revenue': b['ca_ventes'],
+            'sales_cost': b['cout_ventes'],
+            'sales_count': b['nombre_ventes'],
+            'returns_revenue': b['ca_retours'],
+            'returns_cost_restocked': b['cout_remis'],
+            'returns_count': b['nombre_retours'],
+            'lines_without_cost': b['lignes_sans_cout'],
+            'total_expenses': charges_total,
+            'charges_count': None if motif else detail['nombre'],
+            'charges_by_category': [] if motif else detail['par_categorie'],
+            'hors_benefice': [] if motif else detail['hors_benefice'],
+            'charges_non_reparties': non_reparties,
+            'charges_etablissement_exclues': (
+                not motif and not self._voit_les_charges_d_etablissement(request)
+            ),
+            'net_profit': None if motif else n['net'],
+            'net_margin_percentage': None if motif else n['marge_nette'],
+            'net_profit_unavailable_reason': motif,
         }
-
-        return data
 
     @action(detail=False, methods=['get'])
     def profit_margins(self, request):
@@ -2197,22 +2296,12 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         le coût NON : il vient du catalogue, qui n'a pas de devise. Voir
         l'encadré de `profit_margins`, dont ce rapport est la ventilation.
         """
-        from apps.sales.profit_allocation import (
-            allocated_line_ht_revenues_for_sale, effective_unit_cost,
-        )
-
         org = self.get_organization()
         start_date, end_date, _, _ = self._parse_date_range(request)
 
-        sales = self._scope_sales(
-            Sale.objects.filter(
-                organization=org,
-                sale_date__date__gte=start_date,
-                sale_date__date__lte=end_date,
-                status__in=['completed', 'partially_paid'],
-            ),
-            request,
-        ).prefetch_related('items__product')
+        sales = self._ventes_du_benefice(
+            request, org, start_date, end_date,
+        ).prefetch_related(Prefetch('items', queryset=SaleItem.objects.select_related('product')))
 
         buckets = {
             'wholesale': {'revenue': Decimal('0'), 'cost': Decimal('0'), 'quantity': Decimal('0')},
@@ -2220,15 +2309,10 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         }
 
         for sale in sales:
-            # `allocated_line_ht_revenues_for_sale` rend des montants dans la
-            # devise de la FACTURE : la conversion se fait ici, une fois par
-            # vente, plutôt que dans le module d'allocation, qui répartit une
-            # recette entre deux canaux et n'a pas à connaître les monnaies.
-            taux = sale.exchange_rate or Decimal('1')
-            for item, line_revenue in allocated_line_ht_revenues_for_sale(sale):
-                line_revenue = (line_revenue * taux).quantize(Decimal('0.01'))
-                unit_cost = effective_unit_cost(item)
-                line_cost = (item.quantity * unit_cost).quantize(Decimal('0.01'))
+            # Recette HT par ligne, DÉJÀ en devise principale (chaque ligne par
+            # son taux) : la somme retombe au sou sur le CA de la vente.
+            for item, line_revenue in benefice.recettes_ht_par_ligne(sale, list(sale.items.all())):
+                line_cost = benefice.cout_de_ligne(item)
 
                 packaged_units = (
                     (item.package_quantity or Decimal('0')) * (item.packaging_factor or 0)
@@ -2248,8 +2332,8 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 # Ligne mixte : répartition au prorata du nombre d'unités, pour
                 # que les deux colonnes se recollent au total de la vente.
                 share = packaged_units / item.quantity
-                wholesale_revenue = (line_revenue * share).quantize(Decimal('0.01'))
-                wholesale_cost = (line_cost * share).quantize(Decimal('0.01'))
+                wholesale_revenue = benefice.sou(line_revenue * share)
+                wholesale_cost = benefice.sou(line_cost * share)
 
                 buckets['wholesale']['revenue'] += wholesale_revenue
                 buckets['wholesale']['cost'] += wholesale_cost
@@ -2258,18 +2342,28 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 buckets['retail']['cost'] += line_cost - wholesale_cost
                 buckets['retail']['quantity'] += item.quantity - packaged_units
 
+        # Les retours ne se rattachent pas à un canal (une ligne rendue peut être
+        # mixte) : ils forment leur propre ligne, NÉGATIVE, pour que le total du
+        # rapport retombe exactement sur le bénéfice brut.
+        retours = benefice.detail_des_retours(
+            self._retours_du_benefice(request, org, start_date, end_date)
+        )
+        buckets['returns'] = {
+            'revenue': -retours.ca_ht, 'cost': -retours.cout_remis,
+            'quantity': -sum((p['quantite'] for p in retours.par_produit.values()), Decimal('0')),
+        }
+
         def summarize(key, label):
-            revenue = buckets[key]['revenue'].quantize(Decimal('0.01'))
-            cost = buckets[key]['cost'].quantize(Decimal('0.01'))
+            revenue = benefice.sou(buckets[key]['revenue'])
+            cost = benefice.sou(buckets[key]['cost'])
             profit = revenue - cost
-            margin = (profit / revenue * 100) if revenue > 0 else Decimal('0')
             return {
                 'sale_form': key,
                 'label': label,
                 'revenue': revenue,
                 'cost': cost,
                 'gross_profit': profit,
-                'margin_percentage': round(margin, 2),
+                'margin_percentage': benefice.marge(profit, revenue),
                 'quantity': buckets[key]['quantity'].quantize(Decimal('0.001')),
             }
 
@@ -2277,6 +2371,8 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             summarize('wholesale', 'Vente en gros'),
             summarize('retail', 'Vente au détail'),
         ]
+        if retours.nombre:
+            results.append(summarize('returns', 'Retours clients'))
         return Response({
             'results': results,
             'total_revenue': sum((r['revenue'] for r in results), Decimal('0')),
@@ -2284,67 +2380,76 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         })
 
     def _product_profit_rows(self, request, org, start_date, end_date):
-        """Bénéfices par produit, triés, sur le PÉRIMÈTRE ENTIER."""
-        sale_items = self._scope_sale_items(
-            SaleItem.objects.filter(
-                sale__organization=org,
-                sale__sale_date__date__gte=start_date,
-                sale__sale_date__date__lte=end_date,
-                sale__status__in=['completed', 'partially_paid']
-            ),
-            request,
-        ).select_related('product', 'sale').order_by('sale_id', 'id')
+        """
+        Bénéfices par produit, triés, sur le PÉRIMÈTRE ENTIER.
 
-        sale_ids = list(sale_items.values_list('sale_id', flat=True).distinct())
-        sales_by_id = {
-            s.id: s
-            for s in Sale.objects.filter(id__in=sale_ids).prefetch_related('items__product')
-        }
-
-        by_sale_lines = defaultdict(list)
-        for row in sale_items:
-            by_sale_lines[row.sale_id].append(row)
+        ┌──────────────────────────────────────────────────────────────────┐
+        │ LA SOMME DES LIGNES ÉGALE LE BÉNÉFICE BRUT, AU SOU.              │
+        │                                                                  │
+        │ La recette d'un produit n'était PAS convertie en devise          │
+        │ principale (l'allocation rendait la devise de la facture) : sur   │
+        │ un établissement qui facture en francs et en dollars, le tableau  │
+        │ additionnait les deux sous le symbole de la principale, et ne     │
+        │ retombait jamais sur le « Bénéfice brut » imprimé au-dessus de    │
+        │ lui sur la même page. Les recettes viennent désormais de          │
+        │ `benefice.recettes_ht_par_ligne`, en principale, et les retours   │
+        │ sont retirés de leur produit.                                     │
+        └──────────────────────────────────────────────────────────────────┘
+        """
+        ventes = self._ventes_du_benefice(
+            request, org, start_date, end_date,
+        ).prefetch_related(Prefetch('items', queryset=SaleItem.objects.select_related('product')))
 
         product_data = {}
-        for sid, lines in by_sale_lines.items():
-            sale = sales_by_id.get(sid)
-            if not sale:
-                continue
-            alloc_list = allocated_line_ht_revenues_for_sale(sale)
-            alloc_by_item_id = {i.id: rev for i, rev in alloc_list}
 
-            for item in lines:
-                pid = str(item.product.id)
-                if pid not in product_data:
-                    product_data[pid] = {
-                        'product_id': item.product.id,
-                        'product_name': item.product.name,
-                        'product_sku': item.product.sku,
-                        'quantity_sold': Decimal('0'),
-                        'total_revenue': Decimal('0'),
-                        'total_cost': Decimal('0'),
-                        # Ventilation gros/détail, cumulée depuis les lignes :
-                        # elles portent le nombre de contenants facturés et le
-                        # facteur en vigueur au moment de la vente.
-                        '_product': item.product,
-                        '_packages': Decimal('0'),
-                        '_packaged_units': Decimal('0'),
-                    }
+        def ligne_du_produit(product):
+            pid = str(product.id)
+            if pid not in product_data:
+                product_data[pid] = {
+                    'product_id': product.id,
+                    'product_name': product.name,
+                    'product_sku': product.sku,
+                    'quantity_sold': Decimal('0'),
+                    'quantity_returned': Decimal('0'),
+                    'total_revenue': Decimal('0'),
+                    'total_cost': Decimal('0'),
+                    # Ventilation gros/détail, cumulée depuis les lignes :
+                    # elles portent le nombre de contenants facturés et le
+                    # facteur en vigueur au moment de la vente.
+                    '_product': product,
+                    '_packages': Decimal('0'),
+                    '_packaged_units': Decimal('0'),
+                }
+            return product_data[pid]
 
-                cu = effective_unit_cost(item)
-                rev = alloc_by_item_id.get(item.id, Decimal('0')).quantize(Decimal('0.01'))
-                product_data[pid]['quantity_sold'] += item.quantity
-                product_data[pid]['total_revenue'] += rev
-                product_data[pid]['total_cost'] += (cu * item.quantity).quantize(Decimal('0.01'))
+        for sale in ventes:
+            for item, rev in benefice.recettes_ht_par_ligne(sale, list(sale.items.all())):
+                data = ligne_du_produit(item.product)
+                data['quantity_sold'] += item.quantity
+                data['total_revenue'] += rev
+                data['total_cost'] += benefice.cout_de_ligne(item)
                 packages = Decimal(item.package_quantity or 0)
-                product_data[pid]['_packages'] += packages
-                product_data[pid]['_packaged_units'] += packages * (item.packaging_factor or 0)
-        
-        # Calculer profit et marge
+                data['_packages'] += packages
+                data['_packaged_units'] += packages * (item.packaging_factor or 0)
+
+        retours = benefice.detail_des_retours(
+            self._retours_du_benefice(request, org, start_date, end_date)
+        )
+        # Le produit vient du retour lui-même (`select_related`) : relu par
+        # `Product.objects`, un article supprimé en douceur depuis la vente
+        # perdait son retour, et la somme des lignes ne retombait plus sur le
+        # bénéfice brut.
+        for pid, r in retours.par_produit.items():
+            if r['produit'] is None:
+                continue
+            data = ligne_du_produit(r['produit'])
+            data['total_revenue'] -= r['ca_ht']
+            data['total_cost'] -= r['cout_remis']
+            data['quantity_returned'] += r['quantite']
+
         result = []
         for data in product_data.values():
             profit = data['total_revenue'] - data['total_cost']
-            margin = (profit / data['total_revenue'] * 100) if data['total_revenue'] > 0 else Decimal('0')
             product = data.pop('_product')
             packages = data.pop('_packages')
             packaged_units = data.pop('_packaged_units')
@@ -2358,11 +2463,12 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 'quantity_display': display,
                 'packaging_factor': PackagingService.factor(product),
                 'profit': profit,
-                'margin_percentage': round(margin, 2),
+                'margin_percentage': benefice.marge(profit, data['total_revenue']),
             })
-        
-        # Trier par profit décroissant
-        result.sort(key=lambda x: x['profit'], reverse=True)
+
+        # Bénéfice décroissant, puis le nom : sans départage, deux produits à
+        # égalité changent de place d'un appel à l'autre, et d'une page à l'autre.
+        result.sort(key=lambda x: (-x['profit'], x['product_name'].lower()))
         return result
 
     @action(detail=False, methods=['get'])

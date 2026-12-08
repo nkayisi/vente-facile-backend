@@ -505,8 +505,12 @@ class ProductDetailSerializer(serializers.ModelSerializer):
     variants = ProductVariantSerializer(many=True, read_only=True)
     prices = ProductPriceSerializer(many=True, read_only=True)
     
+    # ⚠ Sans borne de chiffres : c'est une marge sur COÛT (`Product.profit_margin`),
+    # et à cinq chiffres un article acheté 10 et vendu 110 (1 000 %) levait au
+    # rendu, donc rendait 500 sur sa fiche. DRF quantise la sortie avec
+    # `context.prec = max_digits`.
     profit_margin = serializers.DecimalField(
-        max_digits=5, decimal_places=2, read_only=True
+        max_digits=None, decimal_places=2, read_only=True
     )
     price_with_tax = serializers.SerializerMethodField()
     stock_by_warehouse = serializers.SerializerMethodField()

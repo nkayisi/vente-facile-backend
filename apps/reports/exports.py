@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
+from apps.core.accord import compte
 from apps.core.exports import (
     KIND_MEASURE,
     KIND_MONEY,
@@ -139,14 +140,18 @@ CUSTOMERS_COLUMNS = [
 #: Le rapport financier par entrepôt (T6). Une colonne par GRANDEUR, jamais un
 #: « détail » fourre-tout : une phrase ne se trie ni ne se somme, et le tableur
 #: la reçoit comme du texte - le défaut déjà corrigé sur la vue d'ensemble.
+#:
+#: ⚠ « Résultat » est devenu « Bénéfice net » : il valait ventes TTC moins TOUTES
+#: les dépenses, brouillons compris, sans le coût des articles vendus.
 WAREHOUSE_COLUMNS = [
-    ReportColumn('warehouse_name', 'Entrepôt', 44, KIND_TEXT),
-    ReportColumn('sales_total', 'Ventes', 28, KIND_MONEY),
-    ReportColumn('expenses_total', 'Dépenses', 28, KIND_MONEY),
-    ReportColumn('cash_in', 'Caisse entrées', 28, KIND_MONEY),
-    ReportColumn('cash_out', 'Caisse sorties', 28, KIND_MONEY),
-    ReportColumn('stock_value', 'Valeur du stock', 30, KIND_MONEY),
-    ReportColumn('result', 'Résultat', 28, KIND_MONEY),
+    ReportColumn('warehouse_name', 'Entrepôt', 40, KIND_TEXT),
+    ReportColumn('sales_total', 'Ventes (TTC)', 26, KIND_MONEY),
+    ReportColumn('gross_profit', 'Bénéfice brut', 26, KIND_MONEY),
+    ReportColumn('charges_total', 'Charges payées', 26, KIND_MONEY),
+    ReportColumn('net_profit', 'Bénéfice net', 26, KIND_MONEY),
+    ReportColumn('cash_in', 'Caisse entrées', 26, KIND_MONEY),
+    ReportColumn('cash_out', 'Caisse sorties', 26, KIND_MONEY),
+    ReportColumn('stock_value', 'Valeur du stock', 28, KIND_MONEY),
 ]
 
 DAILY_CASH_COLUMNS = [
@@ -433,8 +438,10 @@ def build_daily_cash_spec(viewset, request, ctx: TabContext) -> ReportSpec:
         ('Solde de clôture', ctx.money(report['closing_balance'])),
         ('Ventes du jour',
          f"{ctx.money(report['total_sales'])} ({report['total_sales_count']} ventes)"),
-        ('Dépenses',
-         f"{ctx.money(report['expenses'])} ({report['expenses_count']} dépenses)"),
+        # « Sorties de caisse », jamais « Dépenses » : ce total porte aussi les
+        # paiements fournisseurs, la monnaie rendue et les retraits.
+        ('Sorties de caisse',
+         f"{ctx.money(report['expenses'])} ({compte(report['expenses_count'], 'sortie', 'sorties')})"),
         ('Espèces', ctx.money(report['cash_sales'])),
         ('Mobile Money', ctx.money(report['mobile_money_sales'])),
         ('Carte', ctx.money(report['card_sales'])),
@@ -545,22 +552,46 @@ def build_warehouse_spec(viewset, request, ctx: TabContext) -> ReportSpec:
     # ⚠ `ctx.money` FORMATE comme le tableau. Sans lui la synthèse sort
     # « 12500.00 » à côté d'un tableau qui écrit « 12 500 », sur le même
     # document : le même montant s'y lirait de deux façons.
+    motif = total.get('net_profit_unavailable_reason')
     synthese = [
         ('Entrepôts', str(len(lignes))),
-        ('Ventes (total)', ctx.money(total['sales_total'])),
-        ('Dépenses (total)', ctx.money(total['expenses_total'])),
-        ('Résultat (total)', ctx.money(total['result'])),
+        ('Ventes TTC (total)', ctx.money(total['sales_total'])),
+        ('Bénéfice brut (total)', ctx.money(total['gross_profit'])),
+        ('Charges payées (total)', 'Non calculé' if motif else ctx.money(total['charges_total'])),
+        ('Bénéfice net (total)', 'Non calculé' if motif else ctx.money(total['net_profit'])),
     ]
     if ecart:
         synthese.append(("Hors entrepôt (dans le total seul)", ctx.money(ecart)))
+    # Le bénéfice a le même écart, et une charge d'établissement (loyer payé
+    # hors de tout tiroir) en crée un sans qu'aucune vente ne manque : sans ces
+    # lignes, la colonne « Bénéfice net » du tableau et la synthèse donnaient
+    # deux totaux, et rien ne disait d'où venait la différence. Les écrans le
+    # rendent en ligne « Sans entrepôt ».
+    for cle, libelle in (
+        ('gross_profit', 'Hors entrepôt, bénéfice brut'),
+        ('charges_total', 'Hors entrepôt, charges payées'),
+        ('net_profit', 'Hors entrepôt, bénéfice net'),
+    ):
+        if total.get(cle) is None:
+            continue
+        reste = total[cle] - sum((l.get(cle) or ZERO) for l in lignes)
+        if reste:
+            synthese.append((libelle, ctx.money(reste)))
+    if motif:
+        synthese.append(('Bénéfice net', motif))
 
+    colonnes = WAREHOUSE_COLUMNS
+    totaux = ('sales_total', 'gross_profit', 'charges_total', 'net_profit',
+              'cash_in', 'cash_out', 'stock_value')
+    if motif:
+        colonnes = [c for c in WAREHOUSE_COLUMNS if c.key not in ('charges_total', 'net_profit')]
+        totaux = tuple(t for t in totaux if t not in ('charges_total', 'net_profit'))
     return _spec(
         ctx, onglet='Par entrepôt', section='Rapport financier',
-        columns=WAREHOUSE_COLUMNS, rows=lignes,
+        columns=colonnes, rows=lignes,
         extra_summary=synthese,
         empty="Aucun entrepôt dans votre périmètre",
-        totals=('sales_total', 'expenses_total', 'cash_in', 'cash_out',
-                'stock_value', 'result'),
+        totals=totaux,
     )
 
 
@@ -612,7 +643,7 @@ def build_profits_spec(viewset, request, ctx: TabContext) -> ReportSpec:
             'total_revenue': p['total_revenue'],
             'total_cost': p['total_cost'],
             'profit': p['profit'],
-            'margin': ctx.percent(p['margin_percentage']),
+            'margin': '-' if p['margin_percentage'] is None else ctx.percent(p['margin_percentage']),
         }
         for p in viewset._product_profit_rows(
             request, ctx.organization, ctx.start_date, ctx.end_date
@@ -622,14 +653,57 @@ def build_profits_spec(viewset, request, ctx: TabContext) -> ReportSpec:
     marges = viewset._profit_margins_data(
         request, ctx.organization, ctx.start_date, ctx.end_date
     )
-    extra = [
-        ('CA (HT net)', ctx.money(marges['total_revenue'])),
-        ('Coût des marchandises', ctx.money(marges['total_cost'])),
-        ('Bénéfice brut',
-         f"{ctx.money(marges['gross_profit'])} (Marge: {ctx.percent(marges['gross_margin_percentage'])})"),
-        ('Bénéfice net',
-         f"{ctx.money(marges['net_profit'])} (Marge: {ctx.percent(marges['net_margin_percentage'])})"),
+
+    def avec_marge(montant, pourcentage):
+        if pourcentage is None:
+            return ctx.money(montant)
+        return f"{ctx.money(montant)} (marge : {ctx.percent(pourcentage)})"
+
+    # ┌──────────────────────────────────────────────────────────────────┐
+    # │ LE DOCUMENT DIT CE QUI EST RETIRÉ, ET CE QUI NE L'EST PAS.       │
+    # │                                                                  │
+    # │ Le net retirait des dépenses que le papier ne nommait pas : le   │
+    # │ marchand voyait son bénéfice baisser sans savoir de combien ni   │
+    # │ pourquoi. Chaque charge est désormais listée, et ce qui n'est pas │
+    # │ une charge (achats de marchandises, retraits, équipement) aussi, │
+    # │ avec la mention qu'il n'est pas retiré.                          │
+    # └──────────────────────────────────────────────────────────────────┘
+    extra = [('CA HT des ventes', ctx.money(marges['sales_revenue']))]
+    if marges['returns_count']:
+        extra.append((
+            'Retours clients',
+            f"- {ctx.money(marges['returns_revenue'])} "
+            f"({compte(marges['returns_count'], 'retour', 'retours')})",
+        ))
+    extra += [
+        ('CA HT net', ctx.money(marges['total_revenue'])),
+        ('Coût des articles vendus', ctx.money(marges['total_cost'])),
+        ('Bénéfice brut', avec_marge(marges['gross_profit'], marges['gross_margin_percentage'])),
     ]
+    if marges['net_profit_unavailable_reason']:
+        extra.append(('Bénéfice net', 'Non calculé'))
+        extra.append(('Motif', marges['net_profit_unavailable_reason']))
+    else:
+        for charge in marges['charges_by_category']:
+            extra.append((f"Charge : {charge['name']}", f"- {ctx.money(charge['amount'])}"))
+        extra += [
+            ('Total des charges payées', ctx.money(marges['total_expenses'])),
+            ('Bénéfice net', avec_marge(marges['net_profit'], marges['net_margin_percentage'])),
+        ]
+        for hors in marges['hors_benefice']:
+            extra.append((f"Non retiré : {hors['label']}", ctx.money(hors['amount'])))
+        if marges['charges_etablissement_exclues']:
+            extra.append(('Charges', "Hors charges d'établissement (loyer, salaires…), qui ne sont pas dans votre périmètre"))
+        if marges['charges_non_reparties']:
+            extra.append((
+                "Charges d'établissement non réparties",
+                ctx.money(marges['charges_non_reparties']),
+            ))
+    if marges['lines_without_cost']:
+        extra.append((
+            'Sans prix d\'achat',
+            f"{compte(marges['lines_without_cost'], 'ligne vendue', 'lignes vendues')} : le bénéfice est surestimé",
+        ))
     return _spec(
         ctx, onglet='Bénéfices', section='Bénéfices par produit',
         columns=PROFITS_COLUMNS, rows=rows, extra_summary=extra,

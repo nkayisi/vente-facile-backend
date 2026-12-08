@@ -125,14 +125,16 @@ class ExpenseCategoryListSerializer(serializers.ModelSerializer):
     total_spent = serializers.DecimalField(
         max_digits=15, decimal_places=2, read_only=True, default=0
     )
+    nature_display = serializers.CharField(source='get_nature_display', read_only=True)
 
     class Meta:
         model = ExpenseCategory
         fields = [
             'id', 'name', 'code', 'description', 'color', 'icon',
-            'is_active', 'budget_monthly', 'expense_count', 'total_spent',
+            'is_active', 'nature', 'nature_display', 'nature_proposee',
+            'budget_monthly', 'expense_count', 'total_spent',
         ]
-        read_only_fields = ['id']
+        read_only_fields = ['id', 'nature_proposee']
 
 
 class ExpenseCategoryCreateSerializer(serializers.ModelSerializer):
@@ -158,9 +160,27 @@ class ExpenseCategoryCreateSerializer(serializers.ModelSerializer):
         model = ExpenseCategory
         fields = [
             'id', 'name', 'code', 'description', 'color', 'icon',
-            'is_active', 'budget_monthly',
+            'is_active', 'nature', 'nature_proposee', 'budget_monthly',
         ]
-        read_only_fields = ['id']
+        read_only_fields = ['id', 'nature_proposee']
+
+    def save(self, **kwargs):
+        """
+        Une écriture EXPLICITE de la nature tranche la proposition.
+
+        ┌──────────────────────────────────────────────────────────────────────┐
+        │ `'nature' in initial_data`, JAMAIS « la nature a changé ».          │
+        │                                                                      │
+        │ Confirmer « Charge » sur une catégorie déjà en charge ne change      │
+        │ rien à la valeur, et c'est pourtant une réponse : la question ne     │
+        │ doit plus être posée. À l'inverse, un simple renommage n'envoie pas  │
+        │ la nature (les deux clients ne la mettent dans le corps que si on y  │
+        │ a touché) : la proposition survit, puisque personne n'a répondu.     │
+        └──────────────────────────────────────────────────────────────────────┘
+        """
+        if 'nature' in getattr(self, 'initial_data', {}):
+            kwargs['nature_proposee'] = None
+        return super().save(**kwargs)
 
     def validate(self, data):
         """
@@ -210,12 +230,14 @@ class ExpenseCategoryCreateSerializer(serializers.ModelSerializer):
 
 class ExpenseCategoryDetailSerializer(serializers.ModelSerializer):
     expense_count = serializers.SerializerMethodField()
+    nature_display = serializers.CharField(source='get_nature_display', read_only=True)
 
     class Meta:
         model = ExpenseCategory
         fields = [
             'id', 'name', 'code', 'description', 'color', 'icon',
-            'is_active', 'budget_monthly', 'expense_count',
+            'is_active', 'nature', 'nature_display', 'nature_proposee',
+            'budget_monthly', 'expense_count',
             'created_at', 'updated_at',
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']

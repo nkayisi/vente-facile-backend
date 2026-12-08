@@ -222,15 +222,58 @@ class DailyCashMovementSerializer(serializers.Serializer):
     balance_after = serializers.DecimalField(max_digits=15, decimal_places=2)
 
 
+class ChargeParCategorieSerializer(serializers.Serializer):
+    category_id = serializers.CharField()
+    name = serializers.CharField()
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
+    count = serializers.IntegerField()
+
+
+class HorsBeneficeSerializer(serializers.Serializer):
+    key = serializers.CharField()
+    label = serializers.CharField()
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
+    count = serializers.IntegerField()
+
+
 class ProfitMarginSerializer(serializers.Serializer):
-    """Bénéfices et marges"""
-    total_revenue = serializers.DecimalField(max_digits=15, decimal_places=2)
-    total_cost = serializers.DecimalField(max_digits=15, decimal_places=2)
-    gross_profit = serializers.DecimalField(max_digits=15, decimal_places=2)
-    gross_margin_percentage = serializers.DecimalField(max_digits=5, decimal_places=2)
-    total_expenses = serializers.DecimalField(max_digits=15, decimal_places=2)
-    net_profit = serializers.DecimalField(max_digits=15, decimal_places=2)
-    net_margin_percentage = serializers.DecimalField(max_digits=5, decimal_places=2)
+    """
+    Le bénéfice brut et le bénéfice net, avec leur détail.
+
+    ⚠ UNE MARGE N'A PAS DE BORNE DE CHIFFRES (`max_digits=None`), ET ELLE EST
+    NULLABLE. DRF quantise la SORTIE avec `context.prec = max_digits` et lève
+    `InvalidOperation` au-delà : à cinq chiffres, une marge de ±1000 % (un CA
+    de 10, un loyer de 5 000 sur la journée) rendait 500 ; à douze, un CA d'un
+    franc et une charge d'un milliard aussi. `benefice.marge` quantise déjà au
+    centième, et la précision par défaut du contexte (28) suffit. Sans CA, une marge n'existe pas : `null`, jamais 0, qui se lirait
+    « vendu à prix coûtant ».
+
+    Les noms d'origine restent pour les terminaux en service, avec leur sens
+    corrigé : `total_revenue` et `total_cost` sont nets des retours,
+    `total_expenses` ne compte que les CHARGES, et `net_profit` est `null`
+    quand il ne se calcule pas (filtre par vendeur, rôle borné à ses ventes).
+    """
+    currency = serializers.CharField()
+    total_revenue = serializers.DecimalField(max_digits=18, decimal_places=2)
+    total_cost = serializers.DecimalField(max_digits=18, decimal_places=2)
+    gross_profit = serializers.DecimalField(max_digits=18, decimal_places=2)
+    gross_margin_percentage = serializers.DecimalField(max_digits=None, decimal_places=2, allow_null=True)
+    sales_revenue = serializers.DecimalField(max_digits=18, decimal_places=2)
+    sales_cost = serializers.DecimalField(max_digits=18, decimal_places=2)
+    sales_count = serializers.IntegerField()
+    returns_revenue = serializers.DecimalField(max_digits=18, decimal_places=2)
+    returns_cost_restocked = serializers.DecimalField(max_digits=18, decimal_places=2)
+    returns_count = serializers.IntegerField()
+    lines_without_cost = serializers.IntegerField()
+    total_expenses = serializers.DecimalField(max_digits=18, decimal_places=2, allow_null=True)
+    charges_count = serializers.IntegerField(allow_null=True)
+    charges_by_category = ChargeParCategorieSerializer(many=True)
+    hors_benefice = HorsBeneficeSerializer(many=True)
+    charges_non_reparties = serializers.DecimalField(max_digits=18, decimal_places=2, allow_null=True)
+    charges_etablissement_exclues = serializers.BooleanField()
+    net_profit = serializers.DecimalField(max_digits=18, decimal_places=2, allow_null=True)
+    net_margin_percentage = serializers.DecimalField(max_digits=None, decimal_places=2, allow_null=True)
+    net_profit_unavailable_reason = serializers.CharField(allow_null=True)
 
 
 class ProductProfitSerializer(serializers.Serializer):
@@ -243,10 +286,12 @@ class ProductProfitSerializer(serializers.Serializer):
     # `null` pour un produit vendu à la pièce : c'est ce qui dit à l'interface
     # s'il y a une ventilation gros/détail à montrer sous la quantité.
     packaging_factor = serializers.IntegerField(allow_null=True, required=False)
-    total_revenue = serializers.DecimalField(max_digits=15, decimal_places=2)
-    total_cost = serializers.DecimalField(max_digits=15, decimal_places=2)
-    profit = serializers.DecimalField(max_digits=15, decimal_places=2)
-    margin_percentage = serializers.DecimalField(max_digits=5, decimal_places=2)
+    # Ce qui est revenu en retour : déjà retiré de la recette et du coût.
+    quantity_returned = serializers.DecimalField(max_digits=15, decimal_places=3, required=False)
+    total_revenue = serializers.DecimalField(max_digits=18, decimal_places=2)
+    total_cost = serializers.DecimalField(max_digits=18, decimal_places=2)
+    profit = serializers.DecimalField(max_digits=18, decimal_places=2)
+    margin_percentage = serializers.DecimalField(max_digits=None, decimal_places=2, allow_null=True)
 
 
 class StockDetailSerializer(serializers.Serializer):

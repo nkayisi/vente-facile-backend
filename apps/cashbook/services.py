@@ -56,19 +56,26 @@ def primary_sum(field='amount', filter=None, rate='exchange_rate'):
     chose que la ligne qui le porte :
 
     - ``Sale`` porte le sien, le défaut convient ;
-    - ``SaleItem`` n'en a PAS : le taux est celui de sa vente, donc
-      ``rate='sale__exchange_rate'`` ;
+    - ``SaleItem`` n'en a PAS de champ ``exchange_rate`` : une ligne annoncée
+      dans une autre devise que sa facture porte ``price_exchange_rate``, les
+      autres prennent celui de la vente. ``rate`` accepte donc aussi une
+      EXPRESSION : ``rate=benefice.taux_de_ligne_expr()`` ;
     - ``Payment`` en porte un, mais **ce n'est pas celui-là**. Le sien convertit
       le billet reçu vers la devise de la FACTURE, et ``amount`` est déjà dans
       cette devise : c'est encore ``sale__exchange_rate`` qu'il faut. Prendre
       celui du règlement appliquerait la conversion une seconde fois, ou aucune.
     """
     expr = Sum(
-        F(field) * F(rate),
+        F(field) * _taux(rate),
         filter=filter,
         output_field=_MONNAIE,
     )
     return Coalesce(expr, Decimal('0'), output_field=_MONNAIE)
+
+
+def _taux(rate):
+    """Un chemin de champ (`'sale__exchange_rate'`) ou une expression déjà faite."""
+    return F(rate) if isinstance(rate, str) else rate
 
 
 def primary_avg(field='amount', filter=None, rate='exchange_rate'):
@@ -80,7 +87,7 @@ def primary_avg(field='amount', filter=None, rate='exchange_rate'):
     qu'une somme au moins conserve un ordre de grandeur.
     """
     expr = Avg(
-        F(field) * F(rate),
+        F(field) * _taux(rate),
         filter=filter,
         output_field=_MONNAIE,
     )

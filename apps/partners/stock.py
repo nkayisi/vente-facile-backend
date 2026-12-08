@@ -31,6 +31,8 @@ import uuid
 
 from django.db import transaction
 
+from apps.core.accord import accord
+
 from .journal import Acte, Role, consigner
 from .models import EquipmentHolding, EquipmentItem, EquipmentStockMovement, FieldAgent, Partner
 from .refus import Refus
@@ -70,10 +72,6 @@ def entier(saisie, *, signe=False) -> int:
     if abs(valeur) > MAXIMUM:
         raise Refus('Ce nombre paraît trop grand : vérifiez la saisie.', 'nombre_illisible')
     return valeur
-
-
-def accord(n: int, singulier: str, pluriel: str) -> str:
-    return singulier if abs(n) < 2 else pluriel
 
 
 def phrase_appareils(n: int) -> str:

@@ -723,8 +723,14 @@ class SaleViewSet(
           convertit au taux FIGÉ de chaque vente, comme tous les rapports ; le
           panier moyen divise le total CONVERTI, une moyenne brute ne valant
           rien.
+
+        ⚠ TOUTE VENTE ÉMISE COMPTE (`STATUTS_VENDUS`), crédit compris, comme au
+        tableau de bord et dans les rapports. Le hub ne comptait que les ventes
+        RÉGLÉES : la même journée sortait à deux chiffres selon l'écran. Ce qui
+        reste dû se lit sur la carte « À encaisser ».
         """
         from apps.cashbook.services import primary_sum
+        from apps.reports.benefice import STATUTS_VENDUS
 
         period = request.query_params.get('period', 'today')
         today = timezone.localdate()
@@ -739,7 +745,7 @@ class SaleViewSet(
             date_filter = {}
 
         sales = self.filter_queryset(self.get_queryset()).filter(
-            status='completed', **date_filter,
+            status__in=STATUTS_VENDUS, **date_filter,
         )
 
         stats = sales.aggregate(

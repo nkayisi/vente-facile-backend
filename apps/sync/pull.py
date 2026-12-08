@@ -892,7 +892,10 @@ PULL_TABLES = (
 
     # -- livre de caisse
     PullTable('income_categories', 'cashbook.IncomeCategory'),
-    PullTable('expense_categories', 'cashbook.ExpenseCategory'),
+    # Révision 1 : la nature des catégories (cashbook/0013). Un `AddField` avec
+    # défaut ne touche pas `updated_at` : sans révision, les terminaux garderaient
+    # leurs lignes sans nature ni proposition jusqu'à la prochaine écriture.
+    PullTable('expense_categories', 'cashbook.ExpenseCategory', revision=1),
     # Bornées par entrepôt PUIS par auteur (la permission `sales.view_all`),
     # comme `ExpenseViewSet` et `CashMovementViewSet`. Révision 1 : la règle
     # d'auteur suivait le RÔLE, elle suit désormais la permission et la case.

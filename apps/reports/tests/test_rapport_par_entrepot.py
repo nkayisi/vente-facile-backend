@@ -73,6 +73,10 @@ class RapportParEntrepotTests(APITestCase):
         categorie = ExpenseCategory.objects.create(organization=self.org, name='Loyer')
         self._depense(categorie, self.wh_a, 'DEP-A', '300')
         self._depense(categorie, self.wh_b, 'DEP-B', '120')
+        # ⚠ Un BROUILLON de 999 sur WH-A : le « Résultat » d'origine le
+        # retirait, c'est le défaut que les marchands ont vu. Il ne doit plus
+        # rien toucher.
+        self._depense(categorie, self.wh_a, 'DEP-BROUILLON', '999', payee=False)
 
         # Un mouvement de caisse n'a PAS d'entrepôt : il se dérive de sa vente.
         CashMovement.objects.create(
@@ -103,13 +107,24 @@ class RapportParEntrepotTests(APITestCase):
             amount_paid=Decimal(total), currency='CDF', exchange_rate=Decimal('1'),
         )
 
-    def _depense(self, categorie, wh, ref, montant):
-        return Expense.objects.create(
+    def _depense(self, categorie, wh, ref, montant, payee=True):
+        """Une dépense PAYÉE porte sa sortie de caisse : c'est elle qui fait la charge."""
+        depense = Expense.objects.create(
             organization=self.org, category=categorie, warehouse=wh,
             created_by=self.d['manager'], reference=ref, description=ref,
             amount=Decimal(montant), currency='CDF', exchange_rate=Decimal('1'),
             expense_date=self.vente_a.sale_date.date(),
+            status='paid' if payee else 'draft',
         )
+        if payee:
+            CashMovement.objects.create(
+                organization=self.org, expense=depense, direction='out',
+                movement_type='expense', amount=Decimal(montant),
+                currency='CDF', exchange_rate=Decimal('1'),
+                reference=f'MVT-{ref}', description=ref,
+                movement_date=self.vente_a.sale_date, created_by=self.d['manager'],
+            )
+        return depense
 
     def _appel(self, qui):
         self.client.force_authenticate(user=qui)
@@ -131,10 +146,13 @@ class RapportParEntrepotTests(APITestCase):
         self.assertEqual(Decimal(d['MAIN-WH']['sales_total']), Decimal('1000.00'))
         self.assertEqual(Decimal(d['WH-B']['sales_total']), Decimal('700.00'))
 
-    def test_les_depenses_suivent_leur_entrepot(self):
+    def test_les_charges_payees_suivent_leur_entrepot(self):
+        """Le brouillon de 999 n'y est pas : seule une charge PAYÉE compte."""
         d = self._depots(self._appel(self.d['owner']).data)
+        self.assertEqual(Decimal(d['MAIN-WH']['charges_total']), Decimal('300.00'))
+        self.assertEqual(Decimal(d['WH-B']['charges_total']), Decimal('120.00'))
+        # Les noms d'origine, lus par les terminaux en service, valent les charges.
         self.assertEqual(Decimal(d['MAIN-WH']['expenses_total']), Decimal('300.00'))
-        self.assertEqual(Decimal(d['WH-B']['expenses_total']), Decimal('120.00'))
 
     def test_la_caisse_se_DERIVE_de_la_vente(self):
         """
@@ -146,8 +164,22 @@ class RapportParEntrepotTests(APITestCase):
         self.assertEqual(Decimal(d['MAIN-WH']['cash_in']), Decimal('1000.00'))
         self.assertEqual(Decimal(d['WH-B']['cash_in']), Decimal('700.00'))
 
-    def test_le_resultat_est_ventes_moins_depenses(self):
+    def test_le_resultat_est_le_benefice_NET(self):
+        """
+        ┌──────────────────────────────────────────────────────────────────────┐
+        │ LE « RÉSULTAT » RETIRAIT TOUTE DÉPENSE, BROUILLON COMPRIS.          │
+        │                                                                      │
+        │ Il valait ventes TTC moins TOUTES les dépenses, sans filtre de       │
+        │ statut : ce test l'affirmait, sur des dépenses en brouillon. C'est   │
+        │ le défaut que les marchands ont signalé (« une dépense déduit le     │
+        │ bénéfice »). Il vaut désormais brut moins charges payées.            │
+        └──────────────────────────────────────────────────────────────────────┘
+
+        Ces ventes n'ont pas de lignes (coût nul) ni de taxe : brut = CA HT.
+        """
         d = self._depots(self._appel(self.d['owner']).data)
+        self.assertEqual(Decimal(d['MAIN-WH']['gross_profit']), Decimal('1000.00'))
+        self.assertEqual(Decimal(d['MAIN-WH']['net_profit']), Decimal('700.00'))
         self.assertEqual(Decimal(d['MAIN-WH']['result']), Decimal('700.00'))
         self.assertEqual(Decimal(d['WH-B']['result']), Decimal('580.00'))
 
@@ -173,7 +205,7 @@ class RapportParEntrepotTests(APITestCase):
         # 1000 de WH-A, plus 50 de la vente SANS entrepôt que la tolérance de
         # rôle laisse passer. Jamais les 700 de WH-B.
         self.assertEqual(Decimal(t['sales_total']), Decimal('1050.00'))
-        self.assertEqual(Decimal(t['expenses_total']), Decimal('300.00'))
+        self.assertEqual(Decimal(t['charges_total']), Decimal('300.00'))
 
         # LA FUITE ELLE-MÊME : 100 unités à 10 dans SON dépôt, jamais les 40 de
         # WH-B. Sans borne, ce total valait 1 400 - la valeur du stock de tout
@@ -186,7 +218,7 @@ class RapportParEntrepotTests(APITestCase):
         borne ci-dessus refuse trop."""
         t = self._appel(self.d['owner']).data['total']
         self.assertEqual(Decimal(t['sales_total']), Decimal('1750.00'))
-        self.assertEqual(Decimal(t['expenses_total']), Decimal('420.00'))
+        self.assertEqual(Decimal(t['charges_total']), Decimal('420.00'))
         self.assertEqual(Decimal(t['stock_value']), Decimal('1400.00'))
 
     def test_le_stock_de_chaque_depot_est_le_sien(self):
@@ -219,7 +251,8 @@ class RapportParEntrepotTests(APITestCase):
     def test_les_montants_sont_quantifies(self):
         d = self._depots(self._appel(self.d['owner']).data)
         for w in d.values():
-            for cle in ('sales_total', 'expenses_total', 'cash_net', 'stock_value', 'result'):
+            for cle in ('sales_total', 'gross_profit', 'charges_total', 'cash_net',
+                        'stock_value', 'net_profit'):
                 _, _, dec = str(w[cle]).partition('.')
                 self.assertLessEqual(len(dec), 2, f"{cle}={w[cle]}")
 
@@ -279,7 +312,7 @@ class ExportDuRapportParEntrepotTests(RapportParEntrepotTests):
         self.assertIn('Hors entrepôt', corps)
 
     def test_le_document_et_l_ecran_donnent_le_MEME_total(self):
-        ecran = self._appel(self.d['manager']).data['total']['expenses_total']
+        ecran = self._appel(self.d['manager']).data['total']['charges_total']
         corps = self._export(self.d['manager']).content.decode('utf-8-sig')
         # Le montant formaté du document, tel que le tableau l'écrit.
         self.assertIn('300', corps)

@@ -19,7 +19,9 @@ from apps.sales.models import Payment, Sale
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 
 
-class HubVentesPerimetreTests(APITestCase):
+class _HubBase(APITestCase):
+    """Deux ventes réglées : A en devise principale, B en dollars au taux figé."""
+
     def setUp(self):
         self.d = make_org_with_users()
         self.org = self.d['org']
@@ -29,24 +31,29 @@ class HubVentesPerimetreTests(APITestCase):
         # B : 10 USD au taux figé de 2 800, par le caissier B.
         self.v_b = self._vente('VT-B', self.d['cashier_b'], D('10'), 'USD', D('2800'))
 
-    def _vente(self, ref, vendeur, total, devise, taux):
+    def _vente(self, ref, vendeur, total, devise, taux, statut='completed', paye=None):
+        paye = total if paye is None else paye
         vente = Sale.objects.create(
             organization=self.org, warehouse=self.d['warehouse'],
-            register=self.d['register'], reference=ref, status='completed',
-            subtotal=total, total=total, amount_paid=total, currency=devise,
+            register=self.d['register'], reference=ref, status=statut,
+            subtotal=total, total=total, amount_paid=paye,
+            amount_due=total - paye, currency=devise,
             exchange_rate=taux, sold_by=vendeur, sale_date=timezone.now(),
         )
-        Payment.objects.create(
-            organization=self.org, sale=vente, payment_method=self.methode,
-            amount=total, currency=devise, status='completed',
-            received_by=vendeur, paid_at=timezone.now(),
-        )
+        if paye:
+            Payment.objects.create(
+                organization=self.org, sale=vente, payment_method=self.methode,
+                amount=paye, currency=devise, status='completed',
+                received_by=vendeur, paid_at=timezone.now(),
+            )
         return vente
 
     def _get(self, qui, chemin):
         self.client.force_authenticate(qui)
         return self.client.get(chemin, HTTP_X_ORGANIZATION_ID=str(self.org.id))
 
+
+class HubVentesPerimetreTests(_HubBase):
     def test_les_ventes_du_jour_d_un_caissier_sont_les_siennes(self):
         r = self._get(self.d['cashier_a'], '/api/v1/sales/today/')
         self.assertEqual(r.status_code, 200)
@@ -72,3 +79,26 @@ class HubVentesPerimetreTests(APITestCase):
         r = self._get(self.d['owner'], '/api/v1/sales/today/')
         lignes = r.data['results'] if isinstance(r.data, dict) else r.data
         self.assertEqual(sorted(v['reference'] for v in lignes), ['VT-A', 'VT-B'])
+
+
+class HubVentesToutesVentesEmisesTests(_HubBase):
+    """
+    Le hub compte TOUTE vente émise, comme le tableau de bord : la même journée
+    ne sort plus à deux chiffres selon l'écran. Il ne comptait que les ventes
+    réglées, si bien qu'une vente à crédit disparaissait de « Ventes du jour ».
+    """
+
+    def setUp(self):
+        super().setUp()
+        # Une vente à crédit sans acompte : 50 en devise principale.
+        self._vente('VT-C', self.d['cashier_a'], D('50'), 'CDF', D('1'), statut='pending', paye=D('0'))
+        # Une annulée et un brouillon : ce ne sont pas (ou plus) des ventes.
+        self._vente('VT-X', self.d['cashier_a'], D('70'), 'CDF', D('1'), statut='cancelled', paye=D('0'))
+        self._vente('VT-D', self.d['cashier_a'], D('90'), 'CDF', D('1'), statut='draft', paye=D('0'))
+
+    def test_une_vente_a_credit_compte_une_annulee_non(self):
+        r = self._get(self.d['cashier_a'], '/api/v1/sales/stats/?period=today')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data['summary']['count'], 2)
+        self.assertEqual(D(r.data['summary']['total_sales']), D('150'))
+        self.assertEqual(D(r.data['summary']['average']), D('75'))

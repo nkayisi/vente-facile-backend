@@ -1,4 +1,11 @@
-"""Tests pour CA HT, CMV historique et remise globale (rapports bénéfices)."""
+"""
+Tests pour CA HT, CMV historique et remise globale (rapports bénéfices).
+
+L'allocation vit désormais dans `apps/reports/benefice.py`, en devise
+PRINCIPALE (`apps/sales/profit_allocation.py` rendait la devise de la facture et
+a été retiré : plus aucun écran ne s'en servait). Ces ventes sont au taux 1, les
+montants attendus ne changent donc pas.
+"""
 import uuid
 from decimal import Decimal
 
@@ -8,7 +15,8 @@ from django.utils import timezone
 from apps.organizations.models import Organization
 from apps.products.models import Product
 from apps.sales.models import Sale, SaleItem
-from apps.sales.profit_allocation import allocated_line_ht_revenues_for_sale, effective_unit_cost
+from apps.reports.benefice import cout_unitaire as effective_unit_cost
+from apps.reports.benefice import recettes_ht_par_ligne as allocated_line_ht_revenues_for_sale
 
 
 class ProfitAllocationTests(TestCase):

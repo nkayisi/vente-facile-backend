@@ -135,6 +135,18 @@ class OrganizationService:
                 code=exp_code,
                 is_active=True,
             )
+        # Les trois catégories qui ne sont PAS des charges : sans elles, le
+        # marchand range son achat de marchandises ou son retrait dans « Autres
+        # dépenses », qui est une charge, et le bénéfice net les retire.
+        from apps.cashbook import natures
+        for exp_name, exp_code, nature in natures.CATEGORIES_PAR_DEFAUT:
+            ExpenseCategory.objects.create(
+                organization=organization,
+                name=exp_name,
+                code=exp_code,
+                nature=nature,
+                is_active=True,
+            )
         
         # Créer la devise principale de l'organisation
         #

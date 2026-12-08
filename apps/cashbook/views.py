@@ -170,6 +170,10 @@ class ExpenseCategoryViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset()
+        # `?a_confirmer=1` : les catégories dont la nature attend la réponse du
+        # propriétaire (le bandeau des deux surfaces les compte).
+        if self.request.query_params.get('a_confirmer') in ('1', 'true'):
+            queryset = queryset.filter(nature_proposee__isnull=False)
         # Annoter avec le nombre de dépenses et le total dépensé.
         # `total_spent` est CONVERTI en devise principale (montant × taux) pour
         # rester comparable à `budget_monthly`, qui est exprimé en principale.
@@ -187,6 +191,27 @@ class ExpenseCategoryViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
             ),
         )
         return queryset
+
+    def perform_destroy(self, instance):
+        """
+        On ne supprime pas une catégorie qui porte des sorties de caisse.
+
+        `CashMovement.expense_category` est en `SET_NULL` : supprimer la
+        catégorie viderait la rubrique de chaque sortie manuelle qui la porte,
+        et ces sorties quitteraient le bénéfice net (une sortie sans catégorie
+        n'est pas une charge) sans que personne ne le décide. Les dépenses, elles,
+        sont déjà protégées par `PROTECT`, que le gestionnaire d'exceptions rend
+        en 409.
+        """
+        if instance.direct_cash_movements.exists():
+            raise DRFValidationError({
+                'detail': (
+                    "Cette catégorie porte des sorties de caisse : désactivez-la "
+                    "plutôt, l'historique la garde."
+                ),
+                'code': 'categorie_employee',
+            })
+        super().perform_destroy(instance)
 
 
 # =============================================================================

@@ -576,6 +576,9 @@ class RevisionsDuTirageTests(_Perimetre):
             # Les URL des photos : elles portaient l'adresse locale de
             # `PUBLIC_BACKEND_URL`, injoignable d'un terminal (2026-11-25).
             'products',
+            # La nature des catégories de dépense (cashbook/0013) : un `AddField`
+            # avec défaut ne touche pas `updated_at` (2026-12-08).
+            'expense_categories',
         })
 
     def test_la_case_change_le_jeton(self):

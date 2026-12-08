@@ -424,9 +424,10 @@ class OrganizationViewSet(viewsets.ModelViewSet):
         from decimal import Decimal
         from apps.products.models import Product
         from apps.contacts.models import Customer, Supplier
-        from apps.sales.models import Sale, SaleItem, Payment
+        from apps.sales.models import Sale, SaleItem, SaleReturn, Payment
         from apps.inventory.models import Stock
         from apps.cashbook.services import primary_sum
+        from apps.reports import benefice
         from apps.settings.services import CurrencyService
         from apps.core.warehouse_scope import (
             LECTURE,
@@ -543,7 +544,7 @@ class OrganizationViewSet(viewsets.ModelViewSet):
         # Ventes période actuelle
         current_sales = borner_ventes(Sale.objects.filter(
             organization=organization,
-            status='completed',
+            status__in=benefice.STATUTS_VENDUS,
             is_deleted=False,
             sale_date__date__gte=current_start,
             sale_date__date__lte=today
@@ -588,7 +589,6 @@ class OrganizationViewSet(viewsets.ModelViewSet):
         )
         current_stats.update(
             SaleItem.objects.filter(sale__in=current_sales).aggregate(
-                total_cost=Sum(F('cost_price') * F('quantity')),
                 units_sold=Sum('quantity'),
             )
         )
@@ -596,7 +596,7 @@ class OrganizationViewSet(viewsets.ModelViewSet):
         # Ventes période précédente
         previous_sales = borner_ventes(Sale.objects.filter(
             organization=organization,
-            status='completed',
+            status__in=benefice.STATUTS_VENDUS,
             is_deleted=False,
             sale_date__date__gte=previous_start,
             sale_date__date__lte=previous_end
@@ -633,8 +633,34 @@ class OrganizationViewSet(viewsets.ModelViewSet):
         previous_count = previous_stats['count'] or 0
         current_units = current_stats['units_sold'] or 0
         previous_units = previous_stats['units_sold'] or 0
-        current_cost = en_principale(current_stats['total_cost'])
-        gross_profit = current_total - current_cost
+        # ┌──────────────────────────────────────────────────────────────────┐
+        # │ LE BÉNÉFICE BRUT DU TABLEAU DE BORD EST CELUI DES RAPPORTS.      │
+        # │                                                                  │
+        # │ Il valait le CA TTC moins le coût des seules ventes RÉGLÉES,     │
+        # │ sans repli sur le coût du catalogue : la TVA gonflait la marge,  │
+        # │ une vente à crédit n'y entrait pas, une ligne sans coût comptait │
+        # │ pour cent pour cent, et un retour ne s'en retirait jamais. Le    │
+        # │ même mot désignait deux chiffres d'un écran à l'autre. Il vient  │
+        # │ désormais du module `apps/reports/benefice.py`, comme les        │
+        # │ Rapports, et une dépense ne le touche jamais.                    │
+        # └──────────────────────────────────────────────────────────────────┘
+        retours_de_la_periode = benefice.detail_des_retours(
+            benefice.retours_de_la_fenetre(
+                SaleReturn.objects.filter(
+                    organization=organization,
+                    original_sale__in=borner_ventes(Sale.objects.filter(
+                        organization=organization,
+                        status__in=benefice.STATUTS_VENDUS,
+                        is_deleted=False,
+                    )).order_by().values('id'),
+                ),
+                current_start, today,
+            )
+        )
+        brut = benefice.brut(
+            benefice.chiffres_des_ventes(current_sales), retours_de_la_periode,
+        )
+        gross_profit = brut['brut']
         
         # Clients
         total_customers = Customer.objects.filter(
@@ -694,10 +720,10 @@ class OrganizationViewSet(viewsets.ModelViewSet):
                 Sum(F('package_quantity') * F('packaging_factor')),
                 Decimal('0'), output_field=DecimalField(),
             ),
-            # `SaleItem` ne porte pas de taux : c'est celui de sa VENTE qui
-            # ramène la recette en devise principale.
+            # Le taux de la LIGNE : celle annoncée dans une autre devise que
+            # sa facture porte le sien, les autres prennent celui de la vente.
             total_revenue=Coalesce(
-                Sum(F('total') * F('sale__exchange_rate')),
+                Sum(F('total') * benefice.taux_de_ligne_expr()),
                 Decimal('0'),
                 output_field=DecimalField(max_digits=24, decimal_places=6),
             )
@@ -787,9 +813,18 @@ class OrganizationViewSet(viewsets.ModelViewSet):
                     'variation': calc_variation(current_units, previous_units),
                     'previous': previous_units
                 },
+                # Le bénéfice BRUT, avant charges : ventes HT nettes des
+                # retours, moins le coût des articles vendus. `margin` est
+                # rapportée au CA HT net, et `null` sans CA.
                 'gross_profit': {
                     'value': str(gross_profit),
-                    'margin': round((float(gross_profit) / float(current_total) * 100), 1) if current_total > 0 else 0
+                    'margin': (
+                        None if brut['marge_brute'] is None
+                        else round(float(brut['marge_brute']), 1)
+                    ),
+                    'revenue_ht': str(brut['ca_net']),
+                    'returns_count': brut['nombre_retours'],
+                    'lines_without_cost': brut['lignes_sans_cout'],
                 }
             },
             'charts': {
