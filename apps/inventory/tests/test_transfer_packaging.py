@@ -13,9 +13,10 @@ from rest_framework.test import APITestCase
 from apps.inventory.models import Stock, StockMovement, StockTransfer, Warehouse
 from apps.products.models import Product, Unit
 from apps.sales.tests._helpers import make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 
-class _TransferSetup(APITestCase):
+class _TransferSetup(ArticlesDisponiblesPartout, APITestCase):
     """Eau 50cl : paquet de 12, transférée du dépôt principal vers l'annexe."""
 
     def setUp(self):

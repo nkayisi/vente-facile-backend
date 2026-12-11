@@ -742,36 +742,14 @@ class PurchaseReturnViewSet(
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
-        """Annule un retour."""
-        purchase_return = self.get_object()
-        
-        if purchase_return.status in ['shipped', 'completed', 'cancelled']:
-            return Response(
-                {'error': 'Ce retour ne peut pas être annulé'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # Si approuvé, remettre le stock
-        if purchase_return.status == 'approved':
-            from apps.inventory.models import Stock
-            from apps.inventory.packaging import PackagingService
+        """Annule un retour ; approuvé, la marchandise revient (voir `annuler_retour`)."""
+        from .services import TransitionReceptionRefusee, annuler_retour
 
-            for item in purchase_return.items.select_related('product').all():
-                stock, _ = Stock.objects.select_for_update().get_or_create(
-                    organization=purchase_return.organization,
-                    product=item.product,
-                    variant=item.variant,
-                    warehouse=purchase_return.warehouse,
-                    defaults={'quantity': 0}
-                )
-                # Les unités rendues reviennent en vrac : annuler un retour
-                # fournisseur ne reconstitue pas des contenants scellés.
-                PackagingService.apply_base_delta(stock, item.product, item.quantity)
-                stock.save()
-        
-        purchase_return.status = 'cancelled'
-        purchase_return.save()
-        
+        purchase_return = self.get_object()
+        try:
+            annuler_retour(purchase_return, request.user)
+        except TransitionReceptionRefusee as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response({'status': 'cancelled'})
 
 

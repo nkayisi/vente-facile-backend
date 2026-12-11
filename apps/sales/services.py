@@ -52,8 +52,13 @@ class SaleStockService:
         │ NOMMÉ au journal, et `verifier_deploiement` compte ces ventes.   │
         └──────────────────────────────────────────────────────────────────┘
         """
+        # ⚠ Une marchandise remise au client il y a des semaines ne se refuse
+        # pas non plus pour un lot périmé depuis : sans cette tolérance,
+        # `LotPerime` (un `StockInsuffisant`) ferait abandonner le décrément.
+        from apps.inventory.peremption import tolerance_peremption
+
         try:
-            with transaction.atomic():
+            with transaction.atomic(), tolerance_peremption(sale.organization):
                 SaleStockService.apply_decrement(sale, user)
         except StockInsuffisant as exc:
             logger.warning(
@@ -70,9 +75,10 @@ class SaleStockService:
 
         Idempotent : ne fait rien si `is_committed(sale)` est True.
         """
+        from apps.inventory import lots
         from apps.inventory.models import Stock, StockMovement
         from apps.inventory.packaging import PackagingService
-        from apps.inventory.services import FIFOService
+        from apps.inventory.peremption import exiger_vendable, quantites_perimees
 
         if SaleStockService.is_committed(sale):
             return
@@ -89,26 +95,22 @@ class SaleStockService:
             SaleStockService.release_reservation(sale, user)
 
         org = sale.organization
+        items = list(sale.items.select_related('product', 'variant').order_by('product_id'))
+        # La part périmée de chaque rayon, lue UNE fois pour toute la vente :
+        # une requête par ligne coûtait autant d'allers-retours qu'un panier a
+        # d'articles, sous les verrous de stock.
+        perimes = quantites_perimees(org, warehouse, [
+            (i.product_id, i.variant_id) for i in items if i.product.track_inventory
+        ])
 
-        for item in sale.items.select_related('product', 'variant').order_by('product_id'):
+        for item in items:
             if not item.product.track_inventory:
                 continue
 
-            # FIFO : consomme les lots les plus anciens (ou FEFO si périssable)
-            FIFOService.consume_from_batches(
-                organization=org,
-                product=item.product,
-                warehouse=warehouse,
-                quantity=item.quantity,
-                variant=item.variant,
-                reference_type='sale',
-                reference_id=str(sale.id),
-                user=user,
-                notes=f"Vente {sale.reference}",
-                exclude_expired=True,
-                use_fefo=getattr(item.product, 'has_expiry_date', False),
-            )
-
+            # ⚠ LE VERROU DU STOCK D'ABORD, LES LOTS ENSUITE. Les lots étaient
+            # pris ici, avant la ligne de stock, quand une saisie manuelle
+            # prenait la ligne de stock avant les lots : deux gestes simultanés
+            # sur le même article pouvaient s'interbloquer.
             # Stock agrégé : verrou, contrôle du disponible, décrément
             product_cost = item.product.cost_price or Decimal('0.00')
             cost = item.cost_price if item.cost_price and item.cost_price > 0 else product_cost
@@ -147,6 +149,19 @@ class SaleStockService:
 
             # Toute la transaction se défait si une ligne manque de stock.
             PackagingService.exiger_disponible(stock, item.product, item.quantity, 'vendre')
+            # Puis le VENDABLE : ce qui n'existe qu'en lots périmés ne se vend pas.
+            exiger_vendable(
+                item.product, item.quantity, stock.available_quantity,
+                perimes.get((item.product_id, item.variant_id)),
+            )
+            # Les lots, AVANT `stock.save()` : en date d'abord, échéance la plus
+            # proche d'abord ; les périmés en dernier (atteints seulement sous la
+            # tolérance d'un ancien terminal).
+            prises = lots.sortir(
+                organization=org, product=item.product, variant=item.variant,
+                warehouse=warehouse, quantite=item.quantity, ordre=lots.VENTE,
+                user=user, line_id=item.id, notes=f"Vente {sale.reference}",
+            )
 
             # Les deux canaux se décrémentent séparément, chacun dans son
             # compteur : la vente en gros retire des conditionnements scellés,
@@ -159,12 +174,12 @@ class SaleStockService:
             stock.last_movement_at = timezone.now()
             stock.save()
 
-            StockMovement.objects.create(
+            mouvement = StockMovement.objects.create(
                 organization=org,
                 product=item.product,
                 variant=item.variant,
                 warehouse=warehouse,
-                batch=item.batch,
+                batch=lots.lot_principal(prises) or item.batch,
                 movement_type='sale',
                 quantity=-item.quantity,
                 unit_cost=item.cost_price,
@@ -178,6 +193,7 @@ class SaleStockService:
                 notes=f"Vente {sale.reference}",
                 created_by=user,
             )
+            lots.rattacher(prises, mouvement)
 
     @staticmethod
     @transaction.atomic
@@ -318,10 +334,19 @@ class SaleStockService:
             sale.items.filter(product__track_inventory=True).values_list('product_id', flat=True),
         )
 
+        from apps.inventory.assortiment import retablir_si_retire
+        from apps.inventory.models import ProductAvailabilityEvent
+
         for item in sale.items.select_related('product', 'variant').order_by('product_id'):
             if not item.product.track_inventory:
                 continue
 
+            # Remise CORRECTIVE : le client rend ce qu'il a acheté ; l'article
+            # redevient disponible d'office s'il avait été retiré, et c'est tracé.
+            retablir_si_retire(
+                org, item.product_id, warehouse.id, user=user, reference=sale.reference or '',
+                origine=ProductAvailabilityEvent.Origine.CORRECTION_ANNULATION_VENTE,
+            )
             product_cost = item.product.cost_price or Decimal('0.00')
             cost = item.cost_price if item.cost_price and item.cost_price > 0 else product_cost
             stock, created = Stock.objects.select_for_update().get_or_create(
@@ -359,11 +384,21 @@ class SaleStockService:
             stock.last_movement_at = timezone.now()
             stock.save()
 
-            StockMovement.objects.create(
+            # Les lots retrouvent exactement ce que la vente leur a pris (moins
+            # ce qu'un retour partiel leur a déjà rendu). Une vente d'avant le
+            # registre ne retrouve rien : la marchandise revient sans date.
+            from apps.inventory import lots
+
+            prises = lots.rendre(
+                line_id=item.id, user=user, notes=f"Annulation vente {sale.reference}",
+            )
+
+            mouvement = StockMovement.objects.create(
                 organization=org,
                 product=item.product,
                 variant=item.variant,
                 warehouse=warehouse,
+                batch=lots.lot_principal(prises),
                 movement_type='return_in',
                 quantity=item.quantity,
                 unit_cost=item.cost_price,
@@ -380,6 +415,7 @@ class SaleStockService:
                 notes=f"Annulation vente {sale.reference}",
                 created_by=user,
             )
+            lots.rattacher(prises, mouvement)
 
     @staticmethod
     @transaction.atomic
@@ -424,6 +460,16 @@ class SaleStockService:
             if not product.track_inventory:
                 continue
 
+            from apps.inventory.assortiment import retablir_si_retire
+            from apps.inventory.models import ProductAvailabilityEvent
+
+            # Remise CORRECTIVE : on ne bloque jamais un client qui rapporte un
+            # article ; il redevient disponible d'office, et c'est tracé.
+            retablir_si_retire(
+                org, product.id, warehouse.id, user=user,
+                reference=sale_return.reference or '',
+                origine=ProductAvailabilityEvent.Origine.CORRECTION_RETOUR,
+            )
             product_cost = product.cost_price or Decimal('0.00')
             cost = (
                 original_item.cost_price
@@ -462,11 +508,21 @@ class SaleStockService:
             stock.last_movement_at = timezone.now()
             stock.save()
 
-            StockMovement.objects.create(
+            # Le retour revient dans les lots que la vente a pris, jamais plus
+            # qu'elle n'en a pris : retours partiels cumulés.
+            from apps.inventory import lots
+
+            prises = lots.rendre(
+                line_id=original_item.id, quantite=item.quantity, user=user,
+                notes=f"Retour {sale_return.reference}",
+            )
+
+            mouvement = StockMovement.objects.create(
                 organization=org,
                 product=product,
                 variant=original_item.variant,
                 warehouse=warehouse,
+                batch=lots.lot_principal(prises),
                 movement_type='return_in',
                 quantity=item.quantity,
                 unit_cost=original_item.cost_price,
@@ -479,6 +535,7 @@ class SaleStockService:
                 notes=f"Retour {sale_return.reference}",
                 created_by=user,
             )
+            lots.rattacher(prises, mouvement)
 
 
 # =============================================================================

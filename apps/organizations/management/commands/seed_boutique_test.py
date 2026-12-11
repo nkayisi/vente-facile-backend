@@ -316,7 +316,8 @@ class Command(BaseCommand):
 
     def _stock(self, org, entrepots, refs):
         """Du stock dans les DEUX dépôts, et un article SOUS son seuil."""
-        from apps.inventory.models import Stock
+        from apps.inventory.assortiment import rendre_disponible
+        from apps.inventory.models import ProductAvailabilityEvent, Stock
 
         # ⚠ `quantity` DOIT valoir `paquets x facteur + vrac`, sinon `Stock.save`
         #   reporte l'écart sur le vrac en journalisant un avertissement, et la
@@ -336,6 +337,10 @@ class Command(BaseCommand):
             w, p = entrepots.get(we), refs.get(sku)
             if not (w and p):
                 continue
+            # L'article est disponible dans ce dépôt AVANT d'y recevoir du stock,
+            # comme par le chemin ordinaire : avec ou sans stock (« T-PERIS » y
+            # est en rupture, il reste disponible).
+            rendre_disponible(org, [p.id], [w.id], origine=ProductAvailabilityEvent.Origine.CREATION)
             st, cree = Stock.objects.get_or_create(
                 organization=org, product=p, warehouse=w,
                 defaults={"quantity": Decimal(qte), "package_quantity": paquets,

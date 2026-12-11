@@ -15,9 +15,10 @@ from apps.inventory.models import Stock, StockMovement
 from apps.products.models import Product, Unit
 from apps.sales.models import RegisterSession
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 
-class _PackagingSaleSetup(APITestCase):
+class _PackagingSaleSetup(ArticlesDisponiblesPartout, APITestCase):
 
     def setUp(self):
         ctx = make_org_with_users()

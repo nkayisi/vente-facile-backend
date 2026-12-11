@@ -27,6 +27,7 @@ Trois règles de mise en œuvre, qu'on ne peut pas assouplir.
    transaction unique et désactiverait ce mécanisme en silence. Un test l'affirme.
 """
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -249,7 +250,7 @@ def _classify(exc):
         # Le code propre du refus voyage (`inventaire_en_cours`, …) : c'est
         # lui qu'un écran lit pour dire quoi faire, pas la phrase.
         return SyncOperation.Verdict.REJECTED, {
-            'code': getattr(exc, 'code', 'refus_metier'), 'detail': str(exc),
+            'code': getattr(exc, 'code', 'refus_metier'), 'detail': str(exc), **exc.champs(),
         }
     if isinstance(exc, (ImportError, AttributeError, NameError)):
         # ┌──────────────────────────────────────────────────────────────────┐
@@ -289,6 +290,41 @@ def _replay(existing):
         'authoritative': (existing.result or {}).get('authoritative'),
         'errors': existing.error,
     }
+
+
+@contextmanager
+def _regle_de_l_acte(op, ctx):
+    """
+    La règle de disponibilité des articles s'applique-t-elle à CET acte ?
+
+    Oui si son terminal l'appliquait quand il l'a fait : il le dit par
+    `regle_assortiment` à vrai dans l'ENVELOPPE de l'opération (jamais dans le
+    corps, qui reste celui du serializer). Toute autre valeur, absence comprise
+    (un binaire antérieur), pose la tolérance : voir
+    `apps.inventory.assortiment.tolerance_du_terminal`.
+
+    Même chose, indépendamment, pour les dates de péremption :
+    `regle_peremption` à vrai, sinon `apps.inventory.peremption.tolerance_peremption`.
+    ⚠ Deux marques et non une : un terminal peut avoir tiré ses disponibilités
+    sans avoir encore tiré ses lots, et chaque règle ne s'applique qu'à ce que
+    le comptoir savait.
+    """
+    from contextlib import ExitStack
+
+    with ExitStack() as pile:
+        if op.get('regle_assortiment') is not True:
+            from apps.inventory.assortiment import tolerance_du_terminal
+
+            pile.enter_context(tolerance_du_terminal(
+                ctx.organization, user=ctx.user, operation_id=op.get('operation_id'),
+            ))
+        if op.get('regle_peremption') is not True:
+            from apps.inventory.peremption import tolerance_peremption
+
+            pile.enter_context(tolerance_peremption(
+                ctx.organization, operation_id=op.get('operation_id'),
+            ))
+        yield
 
 
 def dispatch(ctx, operations):
@@ -388,7 +424,7 @@ def dispatch(ctx, operations):
                 # la backdater effacerait le seul repère qui reste pour dire
                 # qu'une écriture est arrivée en retard. Elle reste dans le même
                 # `atomic` que l'effet, comme le contrat l'exige.
-                with horloge_de_l_acte(quand):
+                with horloge_de_l_acte(quand), _regle_de_l_acte(op, ctx):
                     _assert_kind_allowed(ctx, kind)
                     payload = resolve_refs(ctx, op.get('payload') or {})
                     outcome = json_safe(fn(ctx, payload) or {})

@@ -46,6 +46,11 @@ class PurchaseOrderItemSerializer(serializers.ModelSerializer):
     
     product_name = serializers.CharField(source='product.name', read_only=True)
     product_sku = serializers.CharField(source='product.sku', read_only=True)
+    # La réception exige la date d'un article périssable : l'écran doit le
+    # savoir avant l'envoi, sans relire la fiche de chaque article.
+    product_has_expiry_date = serializers.BooleanField(
+        source='product.has_expiry_date', read_only=True
+    )
     quantity_pending = serializers.DecimalField(
         max_digits=15, decimal_places=3, read_only=True
     )
@@ -55,7 +60,8 @@ class PurchaseOrderItemSerializer(serializers.ModelSerializer):
     class Meta:
         model = PurchaseOrderItem
         fields = [
-            'id', 'product', 'product_name', 'product_sku', 'variant',
+            'id', 'product', 'product_name', 'product_sku',
+            'product_has_expiry_date', 'variant',
             'description', 'quantity_ordered', 'quantity_received',
             'quantity_pending', 'unit_price',
             'package_quantity', 'loose_quantity', 'package_unit_price',
@@ -226,6 +232,18 @@ class PurchaseOrderCreateSerializer(serializers.ModelSerializer):
         if not value:
             raise serializers.ValidationError("Au moins un article est requis.")
         return value
+
+    def validate(self, data):
+        # On commande pour un entrepôt ce qu'il VEND : sa réception y serait
+        # refusée sur un article qui n'y est pas disponible.
+        if data.get('warehouse') is not None:
+            from apps.inventory.assortiment import exiger_disponibles
+
+            exiger_disponibles(
+                [i['product'].id for i in data.get('items') or []], data['warehouse'].id,
+                verbe='le commander',
+            )
+        return data
 
     def create(self, validated_data):
         items_data = validated_data.pop('items')
@@ -504,6 +522,16 @@ class GoodsReceiptCreateSerializer(serializers.ModelSerializer):
         if not value:
             raise serializers.ValidationError("Au moins un article est requis.")
         return value
+
+    def validate(self, data):
+        if data.get('warehouse') is not None:
+            from apps.inventory.assortiment import exiger_disponibles
+
+            exiger_disponibles(
+                [i['product'].id for i in data.get('items') or [] if i.get('product')],
+                data['warehouse'].id, verbe='le réceptionner',
+            )
+        return data
 
     def create(self, validated_data):
         items_data = validated_data.pop('items')
@@ -818,6 +846,27 @@ class PurchaseReturnCreateSerializer(serializers.ModelSerializer):
         sans savoir quoi saisir.
         """
         from django.db.models import Sum
+
+        # Le lot désigné par une ligne est pris EXACTEMENT à l'approbation
+        # (`lots.sortir(lot_choisi=…)`) : il doit être celui de CET article,
+        # de cette variante, dans CET entrepôt et dans cette organisation.
+        entrepot = data.get('warehouse')
+        for item in data.get('items', []):
+            lot = item.get('batch')
+            if lot is None:
+                continue
+            produit = item['product']
+            variante = item.get('variant')
+            if (
+                lot.organization_id != produit.organization_id
+                or lot.product_id != produit.id
+                or lot.variant_id != (variante.id if variante else None)
+                or (entrepot is not None and lot.warehouse_id != entrepot.id)
+            ):
+                raise serializers.ValidationError({'items': [
+                    f"{produit.name} : le lot {lot.batch_number} n'appartient pas "
+                    "à cet article dans cet entrepôt."
+                ]})
 
         po = data.get('purchase_order')
         if not po:

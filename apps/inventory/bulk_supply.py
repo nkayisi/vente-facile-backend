@@ -129,11 +129,15 @@ def _articles_du_perimetre(organization, warehouse, *, scope, categories, produc
                 or terme in (p.barcode or '').casefold()
             ]
     else:
-        qs = Product.objects.filter(
+        # Seuls les articles DISPONIBLES dans cet entrepôt s'y approvisionnent :
+        # une entrée sur un autre serait refusée à l'envoi, ligne par ligne.
+        from apps.inventory.assortiment import filtrer_disponibles
+
+        qs = filtrer_disponibles(Product.objects.filter(
             organization=organization,
             is_active=True,
             track_inventory=True,
-        ).select_related('unit', 'packaging_unit').order_by('name')
+        ), [warehouse.id]).select_related('unit', 'packaging_unit').order_by('name')
 
         if scope == 'category':
             if not categories:
@@ -324,6 +328,25 @@ def create_bulk_supply(*, organization, user, warehouse, movement_type, lines,
         if produit in verrous:
             erreurs[index] = {'product': [str(refus(organization, {produit: verrous[produit]}))]}
 
+    # L'assortiment, sur sa ligne lui aussi : une entrée ne rend jamais un
+    # article disponible d'office, SAUF l'acte d'un terminal qui n'appliquait
+    # pas encore la règle (`tolerer`, comme les exigences unitaires). Une seule
+    # lecture pour tout l'envoi ; le contrôle sous verrou de
+    # `create_stock_movement` reste la garantie.
+    from .assortiment import DisponibiliteRefusee, _nom_entrepot, indisponibles, tolerer
+
+    manquants = indisponibles(
+        [s.validated_data['product'].id for _, s in serializers_valides], warehouse.id,
+    )
+    if manquants and not tolerer(manquants, warehouse.id):
+        entrepot = _nom_entrepot(warehouse.id)
+        for index, s in serializers_valides:
+            produit = s.validated_data['product']
+            if str(produit.id) in manquants and index not in erreurs:
+                erreurs[index] = {'product': [str(DisponibiliteRefusee(
+                    [(produit.id, produit.name)], entrepot, 'le recevoir',
+                ))]}
+
     if erreurs:
         # ⚠ TOUTES LES ERREURS SONT COLLECTÉES, ET INDEXÉES PAR LIGNE. Lever à
         #   la première ferait corriger une erreur à la fois, soit quarante
@@ -372,12 +395,14 @@ def _a_une_quantite(ligne) -> bool:
 
 def _refuser_les_doublons(retenues) -> None:
     """
-    Deux lignes sur le même article sont REFUSÉES, en le nommant.
+    Deux lignes sur le même article ET la même date sont REFUSÉES, en le nommant.
 
-    ⚠ Elles donneraient deux mouvements dont le coût moyen pondéré dépend de
-      l'ordre d'exécution : le rayon finirait avec un `avg_cost` que personne ne
-      peut reconstituer. Et le magasinier qui saisit deux fois la même référence
-      a presque toujours voulu corriger la première, pas en ajouter une seconde.
+    ⚠ Le magasinier qui saisit deux fois la même référence a presque toujours
+      voulu corriger la première, pas en ajouter une seconde.
+
+    ⚠ DEUX DATES, EN REVANCHE, SONT DEUX LOTS : une livraison porte souvent la
+      même référence sous deux péremptions. Refuser la seconde ligne obligeait à
+      entrer l'une des deux sous une fausse date, ou à faire deux livraisons.
     """
     vus: dict = {}
     doublons = {}
@@ -385,11 +410,13 @@ def _refuser_les_doublons(retenues) -> None:
         produit = str(ligne.get('product') or '')
         if not produit:
             continue
-        if produit in vus:
+        cle = (produit, str(ligne.get('expiry_date') or ''))
+        if cle in vus:
             doublons[index] = [
-                f"Cet article est déjà saisi à la ligne {vus[produit] + 1}."
+                f"Cet article est déjà saisi à la ligne {vus[cle] + 1}"
+                + (" avec la même date." if cle[1] else ".")
             ]
         else:
-            vus[produit] = index
+            vus[cle] = index
     if doublons:
         raise serializers.ValidationError({'lines': doublons})

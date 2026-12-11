@@ -124,6 +124,7 @@ class StockStatsSerializer(serializers.Serializer):
     low_stock_count = serializers.IntegerField()
     out_of_stock_count = serializers.IntegerField()
     expiring_soon_count = serializers.IntegerField()
+    expired_count = serializers.IntegerField()
 
 
 class CurrencyBalanceSerializer(serializers.Serializer):

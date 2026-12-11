@@ -33,11 +33,12 @@ from apps.organizations.models import OrganizationMembership
 from apps.products.models import Product
 from apps.purchases.models import Requisition
 from apps.sales.tests._helpers import make_org_with_users, make_user
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 OPERATIONS = '/api/v1/sync/operations/'
 
 
-class RequisitionParityTests(APITestCase):
+class RequisitionParityTests(ArticlesDisponiblesPartout, APITestCase):
     def setUp(self):
         ctx = make_org_with_users()
         self.__dict__.update(ctx)

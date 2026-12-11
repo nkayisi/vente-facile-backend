@@ -57,7 +57,7 @@ def api_exception_handler(exc, context):
     # └──────────────────────────────────────────────────────────────────────┘
     if isinstance(exc, RefusMetier):
         return Response(
-            {"detail": str(exc), "code": getattr(exc, "code", "refus_metier")},
+            {"detail": str(exc), "code": getattr(exc, "code", "refus_metier"), **exc.champs()},
             status=status.HTTP_400_BAD_REQUEST,
         )
 

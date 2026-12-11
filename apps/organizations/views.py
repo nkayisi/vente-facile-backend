@@ -777,7 +777,10 @@ class OrganizationViewSet(viewsets.ModelViewSet):
         ).order_by('-primary_total')
         
         # Stock bas
+        from apps.inventory.assortiment import q_ligne_disponible
+
         low_stock_count = borner_stocks(Stock.objects.filter(
+            q_ligne_disponible(),
             organization=organization,
             quantity__lte=F('product__reorder_point'),
             product__track_inventory=True,

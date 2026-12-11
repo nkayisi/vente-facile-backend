@@ -12,9 +12,10 @@ from rest_framework.test import APITestCase
 from apps.inventory.models import Stock, StockAdjustment, StockMovement
 from apps.products.models import Product, Unit
 from apps.sales.tests._helpers import make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 
-class _AdjustmentSetup(APITestCase):
+class _AdjustmentSetup(ArticlesDisponiblesPartout, APITestCase):
     """Eau 50cl : paquet de 12."""
 
     def setUp(self):

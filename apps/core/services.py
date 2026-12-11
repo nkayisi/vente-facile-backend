@@ -351,6 +351,9 @@ class PermissionService:
             'subscription.view', 'subscription.manage',
             # Produits
             'products.view', 'products.create', 'products.edit', 'products.delete',
+            # L'assortiment de chaque entrepôt : quels articles y sont disponibles.
+            # Le gérant ne le gère que dans SES entrepôts (`assortiment.exiger_gestion`).
+            'products.manage_availability',
             'categories.view', 'categories.create', 'categories.edit', 'categories.delete',
             # Stock
             'stock.view', 'stock.adjust',
@@ -398,6 +401,9 @@ class PermissionService:
             'users.view', 'users.create', 'users.edit', 'users.deactivate',
             # Produits
             'products.view', 'products.create', 'products.edit', 'products.delete',
+            # L'assortiment de chaque entrepôt : quels articles y sont disponibles.
+            # Le gérant ne le gère que dans SES entrepôts (`assortiment.exiger_gestion`).
+            'products.manage_availability',
             'categories.view', 'categories.create', 'categories.edit', 'categories.delete',
             # Stock
             'stock.view', 'stock.adjust',

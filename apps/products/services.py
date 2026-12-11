@@ -488,10 +488,14 @@ class ProductExcelService:
         return row_data, has_data
     
     @classmethod
-    def import_products(cls, file_content: bytes, organization, user) -> Dict[str, Any]:
+    def import_products(cls, file_content: bytes, organization, user, warehouses=()) -> Dict[str, Any]:
         """
         Importe les produits depuis un fichier Excel.
         Retourne un résumé de l'importation.
+
+        `warehouses` : les entrepôts où chaque article créé naît DISPONIBLE, les
+        mêmes pour toutes les lignes (choisis dans la boîte d'import, validés
+        par la vue). Dans la même transaction que les articles.
         """
         # Valider le fichier
         is_valid, message, wb = cls.validate_import_file(file_content, organization)
@@ -700,9 +704,18 @@ class ProductExcelService:
 
             try:
                 with transaction.atomic():
+                    crees = []
                     for product_data in products_to_create:
-                        Product.objects.create(**product_data)
+                        crees.append(Product.objects.create(**product_data).id)
                         results["created"] += 1
+                    if crees and warehouses:
+                        from apps.inventory.assortiment import rendre_disponible
+                        from apps.inventory.models import ProductAvailabilityEvent
+
+                        rendre_disponible(
+                            organization, crees, warehouses, user=user,
+                            origine=ProductAvailabilityEvent.Origine.IMPORT,
+                        )
             except Exception as e:
                 results["success"] = False
                 results["error"] = f"Erreur lors de la création des produits: {str(e)}"
@@ -1312,7 +1325,8 @@ class ProductExcelService:
 # ---------------------------------------------------------------------------
 
 
-def create_product(serializer, *, organization, user, local_id=None):
+@transaction.atomic
+def create_product(serializer, *, organization, user, local_id=None, origine=None):
     """
     Enregistre un article, plafond d'abonnement compris.
 
@@ -1342,7 +1356,18 @@ def create_product(serializer, *, organization, user, local_id=None):
     if local_id:
         champs['id'] = local_id
 
+    # L'assortiment initial, dans le même `atomic` que l'article : un article
+    # créé sans entrepôt n'apparaîtrait sur aucun écran, pas même le sien.
+    entrepots = serializer.validated_data.pop('warehouses', None)
     instance = serializer.save(**champs)
+    if entrepots:
+        from apps.inventory.assortiment import rendre_disponible
+        from apps.inventory.models import ProductAvailabilityEvent
+
+        rendre_disponible(
+            organization, [instance.id], entrepots, user=user,
+            origine=origine or ProductAvailabilityEvent.Origine.CREATION,
+        )
     nom = instance._meta.model_name
     for perm in (f'view_{nom}', f'change_{nom}', f'delete_{nom}'):
         assign_perm(perm, user, instance)

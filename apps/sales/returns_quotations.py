@@ -170,7 +170,11 @@ def convert_quotation(quotation, user, warehouse, perimetre_borne=False):
 
     # Contrôle de stock AVANT d'écrire quoi que ce soit : convertir puis
     # échouer laisserait un devis converti sur une vente impossible à servir.
+    # L'assortiment d'abord, comme la vente.
     if warehouse:
+        from apps.inventory.assortiment import exiger_disponibles
+
+        exiger_disponibles(quotation.items.values_list('product_id', flat=True), warehouse.id)
         for item in quotation.items.all():
             # Aucun article n'échappe au contrôle : `product.allow_negative_stock`
             # en dispensait celui qui le portait, et il ne décide plus rien.

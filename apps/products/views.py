@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from rest_framework import viewsets, status, filters
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -15,6 +15,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from django.db.models import Sum, Count, Q, F, Exists, OuterRef, DecimalField
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
+from django.utils import timezone
 
 from apps.core.api_mixins import (
     AuditMixin,
@@ -28,7 +29,6 @@ from apps.core.warehouse_scope import (
     entrepots_du_perimetre,
     etendue_de_la_requete,
     exiger_entrepot_lisible_requete,
-    filter_products_by_warehouse_ids,
     filter_queryset_by_warehouse_ids,
     get_membership_for_request,
     nature_de_la_requete,
@@ -48,7 +48,16 @@ from .serializers import (
     ProductBulkUpdateSerializer
 )
 from .services import ProductExcelService
+from .disponibilite import DisponibiliteActionsMixin
 from apps.core.bulk import bulk_update_rows
+from apps.inventory.assortiment import (
+    filtrer_disponibles,
+    filtrer_hors_assortiment,
+    filtrer_nulle_part,
+    exiger_gestion,
+    q_disponible,
+    q_ligne_disponible,
+)
 
 
 def _truthy_query_param(value) -> bool:
@@ -79,16 +88,41 @@ def _annotate_product_total_stock(queryset, wh_ids):
     return queryset.annotate(total_stock=qty - reserved)
 
 
-def _filter_products_by_membership_warehouses(queryset, wh_ids):
+def _annoter_perime(queryset, warehouse_id):
     """
-    Produits visibles dans le périmètre entrepôt (hors owner).
+    Annote ``stock_expired`` : la quantité des lots PÉRIMÉS de l'article dans
+    CET entrepôt (toutes variantes, comme ``total_stock``). Le comptoir la lit
+    pour ne proposer que le vendable : une marchandise périmée ne se vend pas.
+    """
+    from uuid import UUID
 
-    Le corps a DÉMÉNAGÉ dans `apps/core/warehouse_scope.py` : la règle était
-    privée à ce module, si bien que le terminal ne pouvait pas la miroiter - le
-    back-office bornait son catalogue par entrepôt depuis toujours, et le
-    terminal montrait tout. C'est T5 du retour de test.
-    """
-    return filter_products_by_warehouse_ids(queryset, wh_ids)
+    from django.db.models import Subquery
+
+    from apps.inventory.models import StockBatch
+
+    try:
+        UUID(str(warehouse_id))
+    except (TypeError, ValueError):
+        return queryset
+    perimes = (
+        StockBatch.objects.filter(
+            product_id=OuterRef('pk'),
+            warehouse_id=warehouse_id,
+            quantity__gt=0,
+            expiry_date__lt=timezone.localdate(),
+        )
+        .order_by()
+        .values('product_id')
+        .annotate(total=Sum('quantity'))
+        .values('total')
+    )
+    return queryset.annotate(
+        stock_expired=Coalesce(
+            Subquery(perimes, output_field=DecimalField(max_digits=15, decimal_places=3)),
+            Decimal('0'),
+            output_field=DecimalField(max_digits=15, decimal_places=3),
+        )
+    )
 
 
 # =============================================================================
@@ -169,6 +203,7 @@ class CategoryViewSet(TenantViewSetMixin, AuditMixin, viewsets.ModelViewSet):
         if warehouse_id:
             exiger_entrepot_lisible_requete(self.request, warehouse_id)
             stock_qs = Stock.objects.filter(
+                q_ligne_disponible(),
                 product__organization=organization,
                 product__category_id=OuterRef('pk'),
                 warehouse_id=warehouse_id,
@@ -183,6 +218,7 @@ class CategoryViewSet(TenantViewSetMixin, AuditMixin, viewsets.ModelViewSet):
                 if membership else None
             )
             stock_qs = Stock.objects.filter(
+                q_ligne_disponible(),
                 product__organization=organization,
                 product__category_id=OuterRef('pk'),
                 quantity__gt=F('reserved_quantity'),
@@ -213,16 +249,7 @@ class CategoryViewSet(TenantViewSetMixin, AuditMixin, viewsets.ModelViewSet):
             is_deleted=False,
         ).select_related('brand', 'unit')
 
-        if wh_ids is not None:
-            wh_filter = Q(stocks__warehouse_id__in=wh_ids)
-            products = (
-                base_qs
-                .filter(Q(track_inventory=False) | Q(stocks__warehouse_id__in=wh_ids))
-                .distinct()
-                .annotate(total_stock=Sum('stocks__quantity', filter=wh_filter))
-            )
-        else:
-            products = base_qs.annotate(total_stock=Sum('stocks__quantity'))
+        products = _annotate_product_total_stock(filtrer_disponibles(base_qs, wh_ids), wh_ids)
 
         page = self.paginate_queryset(products)
         if page is not None:
@@ -372,21 +399,29 @@ class UnitViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
 # PRODUCT VIEWSET
 # =============================================================================
 
-class ProductViewSet(ExportableListMixin, TenantViewSetMixin, AuditMixin,
+class ProductViewSet(DisponibiliteActionsMixin, ExportableListMixin, TenantViewSetMixin, AuditMixin,
                      BulkActionMixin, viewsets.ModelViewSet):
     """
     ViewSet pour la gestion des produits.
 
-    Liste (GET /products/) : par défaut, produits restreints aux entrepôts assignés au
-    membership (comme le POS). Avec ``full_catalog=true``, tous les produits de
-    l'organisation sont listés ; ``total_stock`` reste sommé sur le périmètre entrepôt
-    lorsque le membre est restreint.
-
-    Lecture fiche (retrieve) et détail stock (stock) : pas de filtre sur les lignes
-    produit au niveau entrepôt ; les lignes de stock renvoyées restent filtrées dans
-    l'action ``stock``.
-
-    Mutations et recherche code-barres : comportement restreint par entrepôt inchangé.
+    ┌──────────────────────────────────────────────────────────────────────────┐
+    │ UNE LISTE D'ARTICLES EST CELLE D'UN ENTREPÔT.                            │
+    │                                                                          │
+    │ Un article n'apparaît que là où il est DISPONIBLE                        │
+    │ (`apps/inventory/assortiment.py`), avec ou sans stock :                  │
+    │                                                                          │
+    │ - sans paramètre : le défaut du membre (le propriétaire voit tout,       │
+    │   les autres les disponibles de leurs entrepôts) ;                       │
+    │ - `warehouse=X` : les disponibles dans X, stock annoté pour X ; avec     │
+    │   `search`, la réponse dit combien d'articles correspondent AILLEURS     │
+    │   (`ailleurs`), pour ne pas proposer de créer un doublon ;               │
+    │ - `hors_assortiment=X` : le catalogue moins X, pour y ajouter un article │
+    │   (exige le droit de gérer X) ;                                          │
+    │ - `disponibilite=nulle_part` : ce qu'il reste à affecter (propriétaire). │
+    │                                                                          │
+    │ La FICHE d'un article se lit toujours : c'est d'elle qu'on le rend       │
+    │ disponible. Une modification vise les articles des entrepôts d'action.   │
+    └──────────────────────────────────────────────────────────────────────────┘
 
     Endpoints:
     - GET /products/ : Liste des produits
@@ -397,7 +432,6 @@ class ProductViewSet(ExportableListMixin, TenantViewSetMixin, AuditMixin,
     - POST /products/bulk-update/ : Mise à jour en masse
     - POST /products/bulk-delete/ : Suppression en masse
     - GET /products/{id}/stock/ : Stock du produit
-    - GET /products/low-stock/ : Produits en stock bas
     - GET /products/search-barcode/ : Recherche par code-barres
     - GET /products/export/ : Catalogue en PDF, classeur ou CSV
     """
@@ -478,7 +512,6 @@ class ProductViewSet(ExportableListMixin, TenantViewSetMixin, AuditMixin,
         'bulk_update': 'products.delete',
         'bulk_delete': 'products.delete',
         'stock': 'stock.view',
-        'low_stock': 'stock.view',
         'search_barcode': 'products.view',
         'import_template': 'products.view',
         'import_products': 'products.create',
@@ -486,6 +519,15 @@ class ProductViewSet(ExportableListMixin, TenantViewSetMixin, AuditMixin,
         # route à TOUS les rôles, en silence.
         'export': 'products.view',
         'check_duplicate': 'products.view',
+        # L'assortiment (`disponibilite.py`) : lire se fait avec le catalogue,
+        # agir exige le droit de gérer, borné aux entrepôts d'action.
+        'availability': 'products.view',
+        'availability_history': 'products.view',
+        'availability_check': 'products.view',
+        'availability_summary': 'products.view',
+        'make_available': 'products.manage_availability',
+        'withdraw': 'products.manage_availability',
+        'availability_bulk': 'products.manage_availability',
     }
 
     def get_serializer_class(self):
@@ -500,12 +542,14 @@ class ProductViewSet(ExportableListMixin, TenantViewSetMixin, AuditMixin,
             return ProductBulkUpdateSerializer
         return ProductDetailSerializer
 
+    #: Les actions qui lisent la FICHE d'un article : jamais bornées par
+    #: l'assortiment, c'est d'elles qu'on le rend disponible.
+    ACTIONS_DE_FICHE = ('retrieve', 'stock', 'availability', 'availability_history',
+                        'make_available', 'withdraw')
+    #: Les actions qui lisent une LISTE d'articles.
+    ACTIONS_DE_LISTE = ('list', 'search_barcode', 'export')
+
     def get_queryset(self):
-        """
-        Scope par entrepôt sur les lignes produit sauf :
-        - GET list avec ``full_catalog=true``
-        - retrieve et action ``stock`` (lecture catalogue / fiche)
-        """
         queryset = super().get_queryset()
 
         # Ajuste le préchargement selon l'action :
@@ -520,51 +564,27 @@ class ProductViewSet(ExportableListMixin, TenantViewSetMixin, AuditMixin,
                 'stocks__warehouse', 'stocks__location',
             )
 
-        # Lire un article et le modifier ne relèvent pas du même périmètre :
-        # la case « consulter tous les entrepôts » ouvre la lecture, jamais la
-        # modification d'un article qui n'est stocké que dans un autre dépôt.
         m = get_membership_for_request(self.request)
-        wh_ids = (
-            entrepots_du_perimetre(
-                m,
-                nature_de_la_requete(self.request),
-                TOUT if self.detail else etendue_de_la_requete(self.request),
-            )
-            if m else None
-        )
-        warehouse_param = self.request.query_params.get('warehouse')
-        effective_wh_ids = wh_ids
-        if warehouse_param:
-            # Le stock d'un entrepôt se LIT : un membre « consulter tous » voit
-            # la disponibilité des autres dépôts depuis le comptoir.
-            exiger_entrepot_lisible_requete(self.request, warehouse_param)
-            effective_wh_ids = [warehouse_param]
-
         action = getattr(self, 'action', None)
 
-        apply_row_scope = True
-        if action in ('list', 'search_barcode'):
-            # Le comptoir vend tout le catalogue : un code-barres scanné doit
-            # trouver l'article même sans stock dans les dépôts du membre,
-            # comme la grille avec `full_catalog=true`.
-            apply_row_scope = not _truthy_query_param(
-                self.request.query_params.get('full_catalog')
+        if action in self.ACTIONS_DE_FICHE:
+            ids = entrepots_du_perimetre(m, LECTURE, TOUT) if m else None
+            return _annotate_product_total_stock(queryset, ids)
+
+        if action in self.ACTIONS_DE_LISTE:
+            queryset, stock_ids = self._borner_la_liste(queryset, m)
+        else:
+            # Modifier, supprimer : les articles disponibles là où le membre AGIT.
+            # La case « consulter tous » ouvre la lecture, jamais la modification.
+            stock_ids = (
+                entrepots_du_perimetre(m, nature_de_la_requete(self.request), TOUT) if m else None
             )
-        elif action in ('retrieve', 'stock'):
-            apply_row_scope = False
-        elif action in (
-            'update',
-            'partial_update',
-            'destroy',
-            'bulk_update',
-            'bulk_delete',
-        ):
-            apply_row_scope = True
+            queryset = filtrer_disponibles(queryset, stock_ids)
 
-        if apply_row_scope:
-            queryset = _filter_products_by_membership_warehouses(queryset, effective_wh_ids)
-
-        queryset = _annotate_product_total_stock(queryset, effective_wh_ids)
+        queryset = _annotate_product_total_stock(queryset, stock_ids)
+        entrepot = (self.request.query_params.get('warehouse') or '').strip()
+        if action in self.ACTIONS_DE_LISTE and entrepot:
+            queryset = _annoter_perime(queryset, entrepot)
 
         # Filtre in_stock : uniquement les produits avec du stock disponible
         in_stock = self.request.query_params.get('in_stock')
@@ -575,6 +595,64 @@ class ProductViewSet(ExportableListMixin, TenantViewSetMixin, AuditMixin,
             )
 
         return queryset
+
+    def _borner_la_liste(self, queryset, m):
+        """
+        `(articles, entrepôts du stock annoté)` d'une liste, selon ses paramètres.
+
+        ⚠ Un entrepôt demandé se VÉRIFIE avant d'être appliqué : l'ignorer en
+          silence afficherait un autre périmètre que celui que l'écran annonce.
+        """
+        params = self.request.query_params
+        entrepot = params.get('warehouse')
+        hors = params.get('hors_assortiment')
+        # Les entrepôts qui bornent la liste, pour `ailleurs` (voir `list`).
+        # `None` : la liste n'est bornée par aucun assortiment.
+        self._bornes_de_la_liste = None
+
+        if entrepot:
+            exiger_entrepot_lisible_requete(self.request, entrepot)
+            self._bornes_de_la_liste = [entrepot]
+            return filtrer_disponibles(queryset, [entrepot]), [entrepot]
+
+        defaut = (
+            entrepots_du_perimetre(m, LECTURE, etendue_de_la_requete(self.request))
+            if m else None
+        )
+        if hors:
+            exiger_gestion(m, [hors], champ='hors_assortiment')
+            return filtrer_hors_assortiment(queryset, hors), defaut
+
+        if params.get('disponibilite') == 'nulle_part':
+            if m is not None and m.role != m.Role.OWNER:
+                raise PermissionDenied(
+                    "Seul le propriétaire voit les articles disponibles nulle part."
+                )
+            return filtrer_nulle_part(queryset), None
+
+        self._bornes_de_la_liste = defaut
+        return filtrer_disponibles(queryset, defaut), defaut
+
+    def list(self, request, *args, **kwargs):
+        """
+        La liste, plus `ailleurs` quand une recherche est BORNÉE par un
+        assortiment (un entrepôt, ou les entrepôts du membre) : combien
+        d'articles correspondent à la recherche sans y être disponibles.
+
+        C'est ce qui décide de « Créer cet article » : proposé seulement si rien
+        ne correspond NULLE PART. Un article qui existe ailleurs se rend
+        disponible, il ne se recrée pas (un doublon partage son code-barres et
+        ses ventes se perdent entre deux fiches).
+        """
+        response = super().list(request, *args, **kwargs)
+        terme = (request.query_params.get('search') or '').strip()
+        bornes = getattr(self, '_bornes_de_la_liste', None)
+        if terme and bornes is not None and isinstance(response.data, dict):
+            catalogue = self.filter_queryset(
+                Product.objects.filter(organization=self.get_organization())
+            )
+            response.data['ailleurs'] = catalogue.exclude(q_disponible(bornes)).count()
+        return response
 
     def perform_create(self, serializer):
         """Le corps vit dans `services.create_product`, partagé avec le journal."""
@@ -614,42 +692,6 @@ class ProductViewSet(ExportableListMixin, TenantViewSetMixin, AuditMixin,
         
         return Response(data)
 
-    @action(detail=False, methods=['get'])
-    def low_stock(self, request):
-        """Retourne les produits en stock bas avec pagination."""
-        organization = self.get_organization()
-        m = get_membership_for_request(request)
-        wh_ids = (
-            entrepots_du_perimetre(m, LECTURE, etendue_de_la_requete(request))
-            if m else None
-        )
-
-        products_qs = Product.objects.filter(
-            organization=organization,
-            is_deleted=False,
-            is_active=True,
-            track_inventory=True,
-        )
-        if wh_ids is not None and not wh_ids:
-            products = Product.objects.none()
-        elif wh_ids is not None:
-            wh_filter = Q(stocks__warehouse_id__in=wh_ids)
-            products = products_qs.annotate(
-                total_stock=Sum('stocks__quantity', filter=wh_filter)
-            ).filter(total_stock__lte=F('reorder_point')).select_related('category', 'brand')
-        else:
-            products = products_qs.annotate(
-                total_stock=Sum('stocks__quantity')
-            ).filter(total_stock__lte=F('reorder_point')).select_related('category', 'brand')
-        
-        page = self.paginate_queryset(products)
-        if page is not None:
-            serializer = ProductListSerializer(page, many=True)
-            return self.get_paginated_response(serializer.data)
-        
-        serializer = ProductListSerializer(products, many=True)
-        return Response(serializer.data)
-
     @action(detail=False, methods=['get'], url_path='search-barcode')
     def search_barcode(self, request):
         """
@@ -677,47 +719,63 @@ class ProductViewSet(ExportableListMixin, TenantViewSetMixin, AuditMixin,
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # `get_queryset()` porte le périmètre entrepôt (levé par
-        # `full_catalog=true`, comme la grille) et l'annotation du stock.
+        # `get_queryset()` porte l'assortiment de l'entrepôt (`?warehouse=`, ou
+        # le défaut du membre) et l'annotation du stock.
+        vendable = _truthy_query_param(request.query_params.get('sellable'))
         candidats = self.get_queryset().filter(is_active=True)
-        if _truthy_query_param(request.query_params.get('sellable')):
+        if vendable:
             candidats = candidats.filter(is_sellable=True)
         candidats = candidats.select_related('category', 'brand', 'unit').prefetch_related(
             None
         ).prefetch_related('stocks__warehouse', 'stocks__location')
 
-        def _carte(product, variante=None):
-            data = ProductListSerializer(
-                product, context=self.get_serializer_context()
-            ).data
+        trouve, variante = self._par_code(candidats, code)
+        if trouve:
+            data = ProductListSerializer(trouve, context=self.get_serializer_context()).data
             if variante is not None:
                 data['selected_variant'] = ProductVariantSerializer(variante).data
             return Response(data)
 
-        product = candidats.filter(barcode=code).first()
-        if product:
-            return _carte(product)
-
-        # Une variante : son article parent doit être dans le périmètre.
-        organization = self.get_organization()
-        variant = ProductVariant.objects.filter(
-            organization=organization,
-            barcode=code,
-            is_deleted=False
-        ).select_related('product').first()
-        if variant:
-            parent = candidats.filter(id=variant.product_id).first()
-            if parent:
-                return _carte(parent, variant)
-
-        product = candidats.filter(sku=code).first()
-        if product:
-            return _carte(product)
+        # L'article existe-t-il AILLEURS ? On le dit, sans proposer de le
+        # créer : ce serait un doublon du même code-barres.
+        catalogue = Product.objects.filter(organization=self.get_organization(), is_active=True)
+        if vendable:
+            catalogue = catalogue.filter(is_sellable=True)
+        ailleurs, _ = self._par_code(catalogue, code)
+        if ailleurs:
+            return Response(
+                {
+                    'detail': "Cet article n'est pas disponible dans cet entrepôt.",
+                    'code': 'article_ailleurs',
+                    'article': {'id': str(ailleurs.id), 'name': ailleurs.name},
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
         return Response(
             {'detail': 'Aucun article ne porte ce code.', 'code': 'produit_introuvable'},
             status=status.HTTP_404_NOT_FOUND
         )
+
+    def _par_code(self, candidats, code):
+        """
+        `(article, variante)` du code dans `candidats`, ou `(None, None)`.
+
+        Ordre de recherche, le même que le terminal (`articleParCodeBarres`) :
+        code-barres exact, code-barres d'une variante (dont le parent doit être
+        parmi les candidats), puis SKU exact.
+        """
+        product = candidats.filter(barcode=code).first()
+        if product:
+            return product, None
+        variant = ProductVariant.objects.filter(
+            organization=self.get_organization(), barcode=code, is_deleted=False,
+        ).first()
+        if variant:
+            parent = candidats.filter(id=variant.product_id).first()
+            if parent:
+                return parent, variant
+        return candidats.filter(sku=code).first(), None
 
     @action(detail=False, methods=['post'], url_path='bulk-update')
     def bulk_update(self, request):
@@ -795,10 +853,28 @@ class ProductViewSet(ExportableListMixin, TenantViewSetMixin, AuditMixin,
                 status=status.HTTP_400_BAD_REQUEST
             )
         
+        # Les entrepôts où les articles naissent disponibles : au moins un, et
+        # chacun où l'auteur peut agir. Le multipart les porte en champ répété.
+        from apps.core.warehouse_scope import exiger_entrepot_actionnable
+
+        entrepots = list(dict.fromkeys(
+            v for v in request.data.getlist('warehouses') if v
+        )) if hasattr(request.data, 'getlist') else list(request.data.get('warehouses') or [])
+        if not entrepots:
+            return Response(
+                {'warehouses': ['Choisissez au moins un entrepôt.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        membre = get_membership_for_request(request)
+        for wid in entrepots:
+            exiger_entrepot_actionnable(membre, wid, champ='warehouses')
+
         organization = self.get_organization()
         file_content = file.read()
-        
-        result = ProductExcelService.import_products(file_content, organization, request.user)
+
+        result = ProductExcelService.import_products(
+            file_content, organization, request.user, warehouses=entrepots,
+        )
         
         if result['success']:
             return Response(result, status=status.HTTP_200_OK)

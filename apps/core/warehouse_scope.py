@@ -490,36 +490,21 @@ def filter_product_queryset(
     etendue: Optional[Etendue] = None,
 ) -> QuerySet:
     """
-    Le périmètre d'un ARTICLE : il se dérive de ses lignes de stock.
+    Le périmètre d'un ARTICLE : les entrepôts où il est DISPONIBLE
+    (`apps/inventory/assortiment.py`), avec ou sans stock.
 
-    ⚠ UN ARTICLE NON SUIVI RESTE VISIBLE DE TOUS : un service n'a de ligne de
-    stock dans AUCUN entrepôt, l'écarter le rendrait invendable partout.
+    ⚠ IL N'Y A PLUS D'EXCEPTION POUR LES ARTICLES NON SUIVIS : un service se
+    rend disponible comme le reste. Le propriétaire voit tout (`None`).
 
-    ⚠ NE PAS S'EN SERVIR POUR BORNER `products` AU TIRAGE. Le tirage pagine sur
-    `(updated_at, id)` et `Stock.save()` ne touche pas `product.updated_at` :
-    un article nouvellement stocké deviendrait éligible derrière le point de
-    reprise et ne descendrait jamais.
+    ⚠ NE PAS S'EN SERVIR POUR BORNER `products` AU TIRAGE : le terminal tire le
+    catalogue entier, c'est ce qui lui permet de dire « existe ailleurs » hors
+    ligne. L'assortiment descend dans sa propre table.
     """
+    from apps.inventory.assortiment import filtrer_disponibles
+
     if membership is None:
         return queryset
-    return filter_products_by_warehouse_ids(
-        queryset, entrepots_du_perimetre(membership, nature, etendue)
-    )
-
-
-def filter_products_by_warehouse_ids(queryset: QuerySet, ids) -> QuerySet:
-    """
-    La règle sur des identifiants DÉJÀ résolus. `None` : aucune restriction ;
-    `[]` : seuls les articles non suivis.
-
-    ⚠ `distinct()` EST OBLIGATOIRE : la condition traverse une relation
-    inverse, et un article stocké dans deux dépôts sortirait deux fois.
-    """
-    if ids is None:
-        return queryset
-    return queryset.filter(
-        Q(track_inventory=False) | Q(stocks__warehouse_id__in=ids)
-    ).distinct()
+    return filtrer_disponibles(queryset, entrepots_du_perimetre(membership, nature, etendue))
 
 
 def filter_cash_movement_queryset(

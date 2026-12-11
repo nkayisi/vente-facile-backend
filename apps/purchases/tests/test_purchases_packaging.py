@@ -16,9 +16,10 @@ from apps.products.models import Product, Unit
 from apps.purchases.models import GoodsReceipt, PurchaseOrder
 from apps.purchases.services import GoodsReceiptStockService
 from apps.sales.tests._helpers import make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 
-class _PurchasePackagingSetup(APITestCase):
+class _PurchasePackagingSetup(ArticlesDisponiblesPartout, APITestCase):
     """Eau 50cl : carton de 12, achetée 4 800 le carton."""
 
     def setUp(self):

@@ -33,12 +33,13 @@ from apps.organizations.models import OrganizationMembership
 from apps.products.models import Product
 from apps.sales.models import Quotation, Register, RegisterSession, Sale
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users, make_user
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 R = OrganizationMembership.Role
 OPERATIONS = '/api/v1/sync/operations/'
 
 
-class _Perimetre(APITestCase):
+class _Perimetre(ArticlesDisponiblesPartout, APITestCase):
     """
     Deux entrepôts : A (principal) et B. Dans A, deux caissiers, un gérant, un
     magasinier, un caissier « Voir tout » et un gérant « Consulter tous ».
@@ -579,6 +580,9 @@ class RevisionsDuTirageTests(_Perimetre):
             # La nature des catégories de dépense (cashbook/0013) : un `AddField`
             # avec défaut ne touche pas `updated_at` (2026-12-08).
             'expense_categories',
+            # La fenêtre de péremption (settings/0017) : même raison, et le
+            # terminal en a besoin pour juger « bientôt » hors ligne (2026-12-09).
+            'organization_settings',
         })
 
     def test_la_case_change_le_jeton(self):

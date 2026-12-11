@@ -32,6 +32,22 @@ from .models import STOCK_OUT_MOVEMENT_TYPES, Stock
 #: divergé sur `production_out`. Voir l'encadré de la source.
 SORTIES_FIFO = list(STOCK_OUT_MOVEMENT_TYPES)
 
+#: Sorties qui prennent d'abord ce qui ne se vend plus (`lots.COMPTAGE`) : ce
+#: qu'on jette, qu'on constate manquant ou qu'on rend au fournisseur. Les
+#: autres (casse, production, vente saisie à la main) prennent la marchandise
+#: dans l'ordre de la vente.
+SORTIES_EN_ORDRE_DE_COMPTAGE = frozenset({'expired', 'adjustment_out', 'return_out'})
+
+#: Sorties qui peuvent désigner un LOT précis (retirer un lot périmé, rendre
+#: un lot au fournisseur, constater la casse d'un lot).
+SORTIES_A_LOT_CHOISI = frozenset({'expired', 'damage', 'adjustment_out', 'return_out'})
+
+
+def ordre_de_sortie(type_mouvement) -> str:
+    from . import lots
+
+    return lots.COMPTAGE if type_mouvement in SORTIES_EN_ORDRE_DE_COMPTAGE else lots.VENTE
+
 
 def create_stock_movement(serializer, *, organization, user, request=None, **extra):
     """
@@ -108,9 +124,9 @@ def _ecrire_mouvement(serializer, *, organization, user, request=None, **extra):
     Tenue sous `atomic` avec ses verrous. **Rien de réseau ne doit entrer
     ici** - voir l'encadré de `create_stock_movement`.
     """
+    from . import lots
     from .models import STOCK_IN_MOVEMENT_TYPES
     from .packaging import PackagingService
-    from .services import FIFOService
     from .verrous import exiger_hors_inventaire
 
     data = serializer.validated_data
@@ -120,6 +136,12 @@ def _ecrire_mouvement(serializer, *, organization, user, request=None, **extra):
     produit = data['product']
     # Le verrou d'inventaire, AVANT tout verrou de ligne : voir `verrous.py`.
     exiger_hors_inventaire(organization, data['warehouse'].id, [produit.id])
+    # Puis l'assortiment, en VERROUILLANT la ligne de disponibilité : un retrait
+    # concurrent attend la fin de cette écriture. Ordre des verrous : inventaire,
+    # disponibilité, stock.
+    from apps.inventory.assortiment import exiger_disponible_ici
+
+    exiger_disponible_ici(produit.id, data['warehouse'].id)
     cout_catalogue = produit.cost_price if produit.cost_price else Decimal('0.00')
     stock, cree = Stock.objects.select_for_update().get_or_create(
         organization=organization,
@@ -142,37 +164,38 @@ def _ecrire_mouvement(serializer, *, organization, user, request=None, **extra):
     if data['quantity'] < 0:
         PackagingService.exiger_disponible(stock, produit, -data['quantity'])
 
-    lot = data.get('batch')
+    # Les lots, AVANT `stock.save()` : une sortie lit le stock total en base
+    # pour savoir ce que les lots ne couvrent pas (voir `lots.sortir`).
+    lot = None
+    prises = []
     if data['quantity'] > 0 and type_mouvement in STOCK_IN_MOVEMENT_TYPES:
-        lot = FIFOService.add_to_batch(
+        prises = [lots.entrer(
             organization=organization,
             product=produit,
-            warehouse=data['warehouse'],
-            quantity=data['quantity'],
-            cost_price=cout_unitaire if cout_unitaire > 0 else cout_catalogue,
-            batch_number=None,  # auto-généré par le service
             variant=data.get('variant'),
-            location=data.get('location'),
-            expiry_date=data.get('expiry_date'),
-            notes=data.get('notes', ''),
+            warehouse=data['warehouse'],
+            quantite=data['quantity'],
+            cout=cout_unitaire if cout_unitaire > 0 else cout_catalogue,
             user=user,
-        )
+            peremption=data.get('expiry_date'),
+            emplacement=data.get('location'),
+            notes=data.get('notes', ''),
+        )]
+        lot = lots.lot_principal(prises)
     elif data['quantity'] < 0 and type_mouvement in SORTIES_FIFO:
-        allocations, _reste = FIFOService.consume_from_batches(
+        prises = lots.sortir(
             organization=organization,
             product=produit,
-            warehouse=data['warehouse'],
-            quantity=abs(data['quantity']),
             variant=data.get('variant'),
-            reference_type=type_mouvement,
-            reference_id=data.get('reference_id'),
+            warehouse=data['warehouse'],
+            quantite=abs(data['quantity']),
+            ordre=ordre_de_sortie(type_mouvement),
             user=user,
+            # Un lot CHOISI (retirer un lot périmé) se prend exactement.
+            lot_choisi=data.get('batch'),
             notes=data.get('notes', ''),
-            exclude_expired=(type_mouvement != 'expired'),
-            use_fefo=getattr(produit, 'has_expiry_date', False),
         )
-        if allocations:
-            lot = allocations[0].batch
+        lot = lots.lot_principal(prises)
 
     # Coût moyen pondéré, sur les seules entrées valorisées.
     if data['quantity'] > 0 and cout_unitaire > 0:
@@ -214,6 +237,7 @@ def _ecrire_mouvement(serializer, *, organization, user, request=None, **extra):
         created_by=user,
         **extra,
     )
+    lots.rattacher(prises, mouvement)
 
     # Report des prix sur la fiche produit, EN DERNIER et dans la même
     # transaction. En dernier parce que l'initialisation d'`avg_cost` ci-dessus

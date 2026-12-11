@@ -292,6 +292,7 @@ class OrganizationSettingsSerializer(serializers.ModelSerializer):
             'receipt_header', 'receipt_footer', 'receipt_paper_width',
             'show_loyalty_on_receipt',
             'low_stock_threshold',
+            'expiry_warning_days',
             'created_at', 'updated_at'
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']

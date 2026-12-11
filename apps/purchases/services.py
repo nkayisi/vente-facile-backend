@@ -50,9 +50,9 @@ class GoodsReceiptStockService:
 
         Idempotent : ne fait rien si ``is_committed(grn)`` est vrai.
         """
+        from apps.inventory import lots
         from apps.inventory.models import Stock, StockMovement
         from apps.inventory.packaging import PackagingService
-        from apps.inventory.services import FIFOService
 
         if GoodsReceiptStockService.is_committed(grn):
             return
@@ -68,6 +68,10 @@ class GoodsReceiptStockService:
             if not item.quantity_accepted or item.quantity_accepted <= 0:
                 continue
 
+            # L'assortiment, sous verrou, AVANT la ligne de stock.
+            from apps.inventory.assortiment import exiger_disponible_ici
+
+            exiger_disponible_ici(item.product_id, warehouse.id, verbe='le réceptionner')
             stock, _ = Stock.objects.select_for_update().get_or_create(
                 organization=org,
                 product=item.product,
@@ -111,21 +115,21 @@ class GoodsReceiptStockService:
                 item.quantity_accepted, loose_accepted, item.packaging_factor
             )
 
-            batch = None
-            if item.batch_number or item.expiry_date:
-                batch = FIFOService.add_to_batch(
-                    organization=org,
-                    product=item.product,
-                    warehouse=warehouse,
-                    quantity=item.quantity_accepted,
-                    cost_price=unit_cost,
-                    batch_number=item.batch_number or None,
-                    variant=item.variant,
-                    expiry_date=item.expiry_date,
-                    user=user,
-                )
+            # ⚠ TOUTE RÉCEPTION CRÉE SON LOT. Elle n'en créait un que si un
+            # numéro ou une date était saisi, et l'écran n'en envoyait jamais :
+            # tout ce qui entrait par une commande d'achat n'avait ni lot, ni
+            # péremption, ni alerte. Le lot porte la ligne de la réception,
+            # par laquelle une annulation le retrouve.
+            prise = lots.entrer(
+                organization=org, product=item.product, variant=item.variant,
+                warehouse=warehouse, quantite=item.quantity_accepted,
+                cout=unit_cost if unit_cost > 0 else (item.product.cost_price or Decimal('0')),
+                user=user, line_id=item.id, numero=item.batch_number or None,
+                peremption=item.expiry_date, notes=f"Réception {grn.reference}",
+            )
+            batch = prise.lot
 
-            StockMovement.objects.create(
+            mouvement = StockMovement.objects.create(
                 organization=org,
                 product=item.product,
                 variant=item.variant,
@@ -155,6 +159,7 @@ class GoodsReceiptStockService:
                 notes=f"Réception {grn.reference}",
                 created_by=user,
             )
+            lots.rattacher([prise], mouvement)
 
     @staticmethod
     @transaction.atomic
@@ -193,6 +198,25 @@ class GoodsReceiptStockService:
             PackagingService.exiger_disponible(
                 stock, item.product, item.quantity_accepted, 'retirer',
             )
+            # Le lot de la réception rend ce qu'il porte encore ; le reste (déjà
+            # vendu) sort d'abord ce qui ne se vend plus. Avant `stock.save()`.
+            from apps.inventory import lots
+
+            prises, reste = lots.reprendre_entrees(
+                line_id=item.id, quantite=item.quantity_accepted, user=user,
+                notes=f"Annulation réception {grn.reference}",
+            )
+            if reste > 0:
+                # Ce que `reprendre_entrees` vient d'ôter aux lots n'a pas
+                # encore quitté le stock en base : sans `deja_retire`, la part
+                # non couverte en serait gonflée et Σ lots dépasserait le stock.
+                prises += lots.sortir(
+                    organization=org, product=item.product, variant=item.variant,
+                    warehouse=warehouse, quantite=reste, ordre=lots.COMPTAGE,
+                    user=user, line_id=item.id,
+                    notes=f"Annulation réception {grn.reference}",
+                    deja_retire=item.quantity_accepted - reste,
+                )
 
             # Symétrique exact de l'entrée : on retire du vrac ce qui y était
             # entré, le reste des contenants repart scellé.
@@ -211,11 +235,12 @@ class GoodsReceiptStockService:
                 item.quantity_accepted, loose_accepted, item.packaging_factor
             )
 
-            StockMovement.objects.create(
+            mouvement = StockMovement.objects.create(
                 organization=org,
                 product=item.product,
                 variant=item.variant,
                 warehouse=warehouse,
+                batch=lots.lot_principal(prises),
                 movement_type='return_out',
                 quantity=-item.quantity_accepted,
                 unit_cost=item.unit_cost or Decimal('0.00'),
@@ -240,6 +265,7 @@ class GoodsReceiptStockService:
                 notes=f"Annulation réception {grn.reference}",
                 created_by=user,
             )
+            lots.rattacher(prises, mouvement)
 
 
 # ==============================================================================
@@ -376,6 +402,26 @@ def completer_reception(grn, user):
 
     po = grn.purchase_order
 
+    # ┌──────────────────────────────────────────────────────────────────────┐
+    # │ UN ARTICLE PÉRISSABLE N'ENTRE PAS SANS SA DATE, NI DÉJÀ PÉRIMÉ.      │
+    # │                                                                      │
+    # │ La réception était le premier chemin d'entrée du stock, et le seul   │
+    # │ où la date n'était jamais demandée : la marchandise entrait sans     │
+    # │ péremption, n'alertait jamais et se vendait après sa date. Les       │
+    # │ lignes en défaut sont NOMMÉES, toutes à la fois.                     │
+    # └──────────────────────────────────────────────────────────────────────┘
+    from apps.inventory.peremption import refus_de_date
+
+    fautes = []
+    for item in grn.items.select_related('product').all():
+        if not item.quantity_accepted or item.quantity_accepted <= 0:
+            continue
+        refus = refus_de_date(item.product, item.expiry_date)
+        if refus:
+            fautes.append(f"{item.product.name} : {refus[0]}")
+    if fautes:
+        raise TransitionReceptionRefusee(" ".join(fautes))
+
     for item in grn.items.select_related('purchase_order_item').all():
         po_item = item.purchase_order_item
         if po_item and item.quantity_accepted:
@@ -493,6 +539,17 @@ def approuver_retour(purchase_return, user=None):
 
         quantity_before = stock.quantity
         PackagingService.exiger_disponible(stock, item.product, item.quantity, 'rendre')
+        # Le lot désigné se rend exactement ; sans lot, ce qui ne se vend plus
+        # part d'abord. Avant `stock.save()`.
+        from apps.inventory import lots
+
+        prises = lots.sortir(
+            organization=purchase_return.organization, product=item.product,
+            variant=item.variant, warehouse=purchase_return.warehouse,
+            quantite=item.quantity, ordre=lots.COMPTAGE, user=user,
+            line_id=item.id, lot_choisi=item.batch,
+            notes=f"Retour fournisseur {purchase_return.reference}",
+        )
         # ⚠ On ne touche PAS `stock.quantity` directement : cela rongeait
         # silencieusement le nombre de contenants scellés. Retirer des unités
         # puise d'abord dans le vrac, puis ouvre un contenant - on ne rescelle
@@ -501,12 +558,12 @@ def approuver_retour(purchase_return, user=None):
         PackagingService.touch(stock)
         stock.save()
 
-        StockMovement.objects.create(
+        mouvement = StockMovement.objects.create(
             organization=purchase_return.organization,
             product=item.product,
             variant=item.variant,
             warehouse=purchase_return.warehouse,
-            batch=item.batch,
+            batch=lots.lot_principal(prises) or item.batch,
             movement_type='return_out',
             quantity=-item.quantity,
             unit_cost=item.unit_cost,
@@ -517,8 +574,87 @@ def approuver_retour(purchase_return, user=None):
             notes=f"Retour fournisseur {purchase_return.reference}",
             created_by=user,
         )
+        lots.rattacher(prises, mouvement)
 
     purchase_return.status = PurchaseReturn.Status.APPROVED
+    purchase_return.save(update_fields=['status', 'updated_at'])
+    return purchase_return
+
+
+@transaction.atomic
+def annuler_retour(purchase_return, user=None):
+    """
+    Annule un retour fournisseur ; s'il était approuvé, la marchandise revient.
+
+    ⚠ CE CORPS VIVAIT DANS LA VUE, ET IL RENDAIT 500 : `select_for_update`
+    hors de toute transaction (`ATOMIC_REQUESTS` est à faux), et la remise en
+    stock n'écrivait AUCUN mouvement - le journal ne disait pas d'où venait la
+    marchandise. Les lots retrouvent exactement ce que l'approbation leur a pris.
+    """
+    from apps.inventory import lots
+    from apps.inventory.assortiment import retablir_si_retire
+    from apps.inventory.models import ProductAvailabilityEvent, Stock, StockMovement
+    from apps.inventory.packaging import PackagingService
+
+    from .models import PurchaseReturn
+
+    if purchase_return.status in (
+        PurchaseReturn.Status.SHIPPED, PurchaseReturn.Status.COMPLETED,
+        PurchaseReturn.Status.CANCELLED,
+    ):
+        raise TransitionReceptionRefusee("Ce retour ne peut pas être annulé.")
+
+    if purchase_return.status == PurchaseReturn.Status.APPROVED:
+        # Comme l'approbation qu'elle défait : la marchandise qui revient en
+        # plein comptage fausserait l'écart que l'inventaire va appliquer.
+        from apps.inventory.verrous import exiger_hors_inventaire
+        exiger_hors_inventaire(
+            purchase_return.organization, purchase_return.warehouse_id,
+            purchase_return.items.values_list('product_id', flat=True),
+        )
+        for item in purchase_return.items.select_related('product', 'variant').all():
+            # Remise CORRECTIVE quant à la disponibilité : jamais refusée.
+            retablir_si_retire(
+                purchase_return.organization_id, item.product_id, purchase_return.warehouse_id,
+                user=user, reference=purchase_return.reference or '',
+                origine=ProductAvailabilityEvent.Origine.CORRECTION_RETOUR_FOURNISSEUR,
+            )
+            stock, _ = Stock.objects.select_for_update().get_or_create(
+                organization=purchase_return.organization,
+                product=item.product,
+                variant=item.variant,
+                warehouse=purchase_return.warehouse,
+                defaults={'quantity': Decimal('0.000')},
+            )
+            quantity_before = stock.quantity
+            # Les unités rendues reviennent en vrac : annuler un retour ne
+            # reconstitue pas des contenants scellés.
+            PackagingService.apply_base_delta(stock, item.product, item.quantity)
+            PackagingService.touch(stock)
+            stock.save()
+            prises = lots.rendre(
+                line_id=item.id, user=user,
+                notes=f"Annulation retour fournisseur {purchase_return.reference}",
+            )
+            mouvement = StockMovement.objects.create(
+                organization=purchase_return.organization,
+                product=item.product,
+                variant=item.variant,
+                warehouse=purchase_return.warehouse,
+                batch=lots.lot_principal(prises),
+                movement_type='return_in',
+                quantity=item.quantity,
+                unit_cost=item.unit_cost,
+                quantity_before=quantity_before,
+                quantity_after=stock.quantity,
+                reference_type='purchase_return_cancel',
+                reference_id=purchase_return.id,
+                notes=f"Annulation retour fournisseur {purchase_return.reference}",
+                created_by=user,
+            )
+            lots.rattacher(prises, mouvement)
+
+    purchase_return.status = PurchaseReturn.Status.CANCELLED
     purchase_return.save(update_fields=['status', 'updated_at'])
     return purchase_return
 
@@ -760,29 +896,49 @@ def lignes_proposees(organization, warehouse, *, inclure_rupture_seule=False):
     `inclure_rupture_seule` restreint aux ruptures : c'est ce qu'on emporte au
     marché quand on n'a pas le temps de tout racheter.
     """
-    from apps.inventory.models import Stock
+    from django.db.models import DecimalField, Q, Sum
+    from django.db.models.functions import Coalesce
 
+    from apps.inventory.assortiment import filtrer_disponibles
+    from apps.products.models import Product
+
+    # ┌──────────────────────────────────────────────────────────────────────┐
+    # │ PARTIR DE L'ASSORTIMENT, PAS DU STOCK : LE JOINT EST EXTERNE.        │
+    # │                                                                      │
+    # │ Un article DISPONIBLE ici et jamais approvisionné n'a aucune ligne   │
+    # │ de stock : parti des lignes, il ne serait jamais proposé, alors que  │
+    # │ c'est précisément celui qu'on réapprovisionne. Son stock vaut zéro.  │
+    # │ Les variantes et emplacements de la paire se somment : une ligne par │
+    # │ article, comme le bordereau.                                         │
+    # └──────────────────────────────────────────────────────────────────────┘
+    decimal = DecimalField(max_digits=15, decimal_places=3)
     qs = (
-        Stock.objects.filter(
-            organization=organization,
-            warehouse=warehouse,
-            product__track_inventory=True,
-            product__is_active=True,
-            product__reorder_point__gt=0,
+        filtrer_disponibles(
+            Product.objects.filter(
+                organization=organization,
+                track_inventory=True,
+                is_active=True,
+                reorder_point__gt=0,
+            ),
+            [warehouse.id],
         )
-        .select_related('product', 'product__unit')
-        .order_by('product__name')
+        .annotate(_stock_ici=Coalesce(
+            Sum('stocks__quantity', filter=Q(stocks__warehouse_id=warehouse.id)),
+            Decimal('0'), output_field=decimal,
+        ))
+        .filter(_stock_ici__lte=F('reorder_point'))
+        .select_related('unit')
+        .order_by('name')
     )
-    qs = qs.filter(quantity__lte=F('product__reorder_point'))
     if inclure_rupture_seule:
-        qs = qs.filter(quantity__lte=0)
+        qs = qs.filter(_stock_ici__lte=0)
 
     lignes = []
-    for s in qs:
-        seuil = s.product.reorder_point or Decimal('0')
-        dispo = s.quantity or Decimal('0')
+    for produit in qs:
+        seuil = produit.reorder_point or Decimal('0')
+        dispo = produit._stock_ici or Decimal('0')
         lignes.append({
-            'product': s.product,
+            'product': produit,
             'stock': dispo,
             'reorder_point': seuil,
             # ⚠ LE MANQUE EST UNE PROPOSITION, PAS UNE DÉCISION : on propose de
@@ -900,6 +1056,14 @@ def create_requisition(
             f"{etrangers} article(s) demandé(s) n'appartiennent pas à cet "
             "établissement."
         )
+
+    # On demande à réapprovisionner ce que l'entrepôt VEND : un article qui
+    # n'y est pas disponible y serait refusé à la réception. ⚠ APRÈS le
+    # contrôle d'appartenance : le refus NOMME les articles, et nommer celui
+    # d'une autre organisation confirmerait qu'il existe.
+    from apps.inventory.assortiment import exiger_disponibles
+
+    exiger_disponibles(ids, warehouse.id, verbe='le demander')
 
     for ligne in lignes:
         produit = ligne['product']

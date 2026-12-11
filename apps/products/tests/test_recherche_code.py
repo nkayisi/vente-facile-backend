@@ -7,12 +7,15 @@ dépôt compris : la fiche ne porte aucun stock, et un article bien présent se
 serait lu « 0 en stock ».
 
 Rôle GÉRANT : le périmètre entrepôt n'est appliqué qu'à un rôle borné.
+Un article n'est trouvé que là où il est DISPONIBLE (l'assortiment) ; le stock
+créé par le test l'y rend disponible par le filet de `Stock.save`.
 """
 from decimal import Decimal
 
 from rest_framework import status
 from rest_framework.test import APITestCase
 
+from apps.inventory.assortiment import rendre_disponible
 from apps.inventory.models import Stock, Warehouse
 from apps.products.models import Product
 from apps.sales.tests._helpers import make_org_with_users
@@ -69,7 +72,12 @@ class RechercheParCodeTests(APITestCase):
             status.HTTP_404_NOT_FOUND,
         )
 
-    def test_full_catalog_trouve_un_article_sans_rayon_dans_le_depot(self):
+    def test_un_article_d_AILLEURS_est_nomme_sans_etre_rendu(self):
+        """
+        L'article existe, mais pas dans l'entrepôt de la caisse : 404
+        `article_ailleurs`, nommé. Le comptoir le dit, sans proposer de créer un
+        doublon du même code-barres.
+        """
         autre = Warehouse.objects.create(
             organization=self.org, branch=self.branch, name='Réserve', code='RES',
         )
@@ -81,11 +89,21 @@ class RechercheParCodeTests(APITestCase):
         Stock.objects.create(
             organization=self.org, product=nouveau, warehouse=autre, quantity=Decimal('5'),
         )
-        # Sans `full_catalog`, le gérant ne voit que les articles de SES dépôts.
-        self.assertEqual(self._chercher('7613035000001').status_code, status.HTTP_404_NOT_FOUND)
-        reponse = self._chercher('7613035000001', full_catalog='true')
+        reponse = self._chercher('7613035000001')
+        self.assertEqual(reponse.status_code, status.HTTP_404_NOT_FOUND, reponse.data)
+        self.assertEqual(reponse.data['code'], 'article_ailleurs')
+        self.assertEqual(reponse.data['article'], {'id': str(nouveau.id), 'name': 'Lait Nido'})
+
+    def test_disponible_ici_SANS_STOCK_il_est_rendu(self):
+        """Disponible dans le dépôt de la caisse, jamais approvisionné : il se vend."""
+        nouveau = Product.objects.create(
+            organization=self.org, name='Lait Nido', slug='lait-nido', sku='NIDO-1',
+            barcode='7613035000001', selling_price=Decimal('9000'),
+            track_inventory=True, is_active=True,
+        )
+        rendre_disponible(self.org, [nouveau.id], [self.warehouse.id], origine='manuel')
+        reponse = self._chercher('7613035000001')
         self.assertEqual(reponse.status_code, status.HTTP_200_OK, reponse.data)
-        # Le stock lu est celui de la CAISSE : aucun rayon ici.
         self.assertEqual(Decimal(str(reponse.data['stock_quantity'])), Decimal('0'))
 
     def test_un_code_inconnu_rend_404_avec_son_code(self):

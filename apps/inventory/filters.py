@@ -17,7 +17,8 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from .models import (
-    InventorySession, Stock, StockAdjustment, StockMovement, StockTransfer,
+    InventorySession, Stock, StockAdjustment, StockBatch, StockMovement,
+    StockTransfer,
 )
 
 #: Types de mouvement qui font ENTRER de la marchandise.
@@ -303,3 +304,63 @@ class InventorySessionFilter(django_filters.FilterSet):
     class Meta:
         model = InventorySession
         fields = ['status', 'scope_type', 'warehouse']
+
+
+class StockBatchFilter(django_filters.FilterSet):
+    """
+    Filtres des lots (page « Péremptions »).
+
+    `etat` lit la fenêtre de L'ÉTABLISSEMENT (`expiry_warning_days`) et ne
+    retient que les lots qui portent encore une quantité : un lot vidé n'est ni
+    périmé, ni « bientôt », il n'est plus là.
+    """
+
+    warehouse = django_filters.UUIDFilter(field_name='warehouse_id')
+    product = django_filters.UUIDFilter(field_name='product_id')
+    variant = django_filters.UUIDFilter(field_name='variant_id')
+    category = CategorySubtreeFilter()
+    search = django_filters.CharFilter(method='filter_search')
+    etat = django_filters.ChoiceFilter(
+        method='filter_etat',
+        choices=[
+            ('perime', 'Périmés'),
+            ('bientot', 'Bientôt périmés'),
+            ('sans_date', 'Sans date'),
+            ('ok', 'En date'),
+        ],
+    )
+    porteurs = django_filters.BooleanFilter(method='filter_porteurs')
+
+    class Meta:
+        model = StockBatch
+        fields = ['warehouse', 'product', 'variant']
+
+    def filter_search(self, queryset, name, value):
+        value = (value or '').strip()
+        if not value:
+            return queryset
+        return queryset.filter(
+            Q(batch_number__icontains=value)
+            | Q(product__name__icontains=value)
+            | Q(product__sku__icontains=value)
+            | Q(product__barcode__icontains=value)
+        )
+
+    def filter_porteurs(self, queryset, name, value):
+        return queryset.filter(quantity__gt=0) if value else queryset
+
+    def filter_etat(self, queryset, name, value):
+        from apps.core.warehouse_scope import get_membership_for_request
+
+        from . import peremption
+
+        membership = get_membership_for_request(self.request) if self.request else None
+        jours = peremption.fenetre(membership.organization_id) if membership else (
+            peremption.FENETRE_PAR_DEFAUT
+        )
+        return queryset.filter(
+            peremption.filtre_etat(
+                value, aujourdhui=timezone.localdate(), jours=jours,
+            ),
+            quantity__gt=0,
+        )

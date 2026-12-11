@@ -1812,24 +1812,30 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         out_of_stock = decomptes['out_of_stock']
         low_stock = decomptes['low_stock']
         
-        # Lots expirant bientôt (30 jours)
-        expiring_date = timezone.localdate() + timedelta(days=30)
-        batches = StockBatch.objects.filter(
-            organization=org,
-            expiry_date__lte=expiring_date,
-            expiry_date__gte=timezone.localdate(),
-            quantity__gt=0
-        )
+        # Lots bientôt périmés (fenêtre de L'ÉTABLISSEMENT) et lots périmés qui
+        # portent encore une quantité : ceux-là ne se vendent plus.
+        from apps.inventory import peremption
+
+        aujourdhui = timezone.localdate()
+        batches = StockBatch.objects.filter(organization=org, quantity__gt=0)
         if request is not None:
             batches = self._scope_stock_batches(batches, request)
-        expiring_count = batches.count()
-        
+        compteurs = batches.aggregate(
+            bientot=Count('id', filter=peremption.filtre_etat(
+                peremption.BIENTOT, aujourdhui=aujourdhui, jours=peremption.fenetre(org),
+            )),
+            perimes=Count('id', filter=peremption.filtre_etat(
+                peremption.PERIME, aujourdhui=aujourdhui, jours=0,
+            )),
+        )
+
         return {
             'total_products': total_products,
             'total_stock_value': total_value,
             'low_stock_count': low_stock,
             'out_of_stock_count': out_of_stock,
-            'expiring_soon_count': expiring_count,
+            'expiring_soon_count': compteurs['bientot'],
+            'expired_count': compteurs['perimes'],
         }
     
     def _get_cashbook_stats(self, org, start_date, end_date, request=None):

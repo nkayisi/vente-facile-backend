@@ -377,6 +377,100 @@ def categories_a_confirmer():
     )]
 
 
+def stock_hors_assortiment():
+    """
+    L'invariant de l'assortiment : une ligne de stock non nulle (quantité ou
+    réservé) n'existe que dans un entrepôt où l'article est disponible.
+
+    Le chemin ordinaire le tient (refus d'entrée, retrait refusé, filet de
+    `Stock.save`) ; une écriture à la main peut le rompre. L'article s'y
+    trouverait en stock sans s'y voir, ni se vendre, ni se compter.
+    """
+    from django.db.models import Q
+
+    from apps.inventory.assortiment import q_ligne_disponible
+    from apps.inventory.models import Stock
+
+    n = (
+        Stock.objects.filter(~Q(quantity=0) | ~Q(reserved_quantity=0))
+        .exclude(q_ligne_disponible())
+        .count()
+    )
+    if not n:
+        return [Constat(OK, 'assortiment', "Tout stock non nul est dans un entrepôt où l'article est disponible.")]
+    return [Constat(
+        AVERTISSEMENT, 'assortiment',
+        f"{compte(n, 'ligne de stock non nulle', 'lignes de stock non nulles')} dans un "
+        "entrepôt où l'article n'est pas disponible : lancez `reparer_disponibilites`.",
+    )]
+
+
+def articles_nulle_part():
+    """
+    Les articles actifs disponibles dans AUCUN entrepôt : absents de tous les
+    comptoirs et de toutes les listes jusqu'à ce que le propriétaire les affecte.
+
+    Au lendemain de la reprise stricte, ce sont d'abord les SERVICES (articles
+    non suivis), qui n'ont jamais eu de ligne de stock : le compte les isole.
+    """
+    from apps.inventory.assortiment import filtrer_nulle_part
+    from apps.products.models import Product
+
+    nulle_part = filtrer_nulle_part(Product.objects.filter(is_active=True))
+    n = nulle_part.count()
+    if not n:
+        return [Constat(OK, 'assortiment', "Chaque article actif est disponible dans au moins un entrepôt.")]
+    services = nulle_part.filter(track_inventory=False).count()
+    detail = f", dont {compte(services, 'non suivi', 'non suivis')} (services)" if services else ''
+    return [Constat(
+        AVERTISSEMENT, 'assortiment',
+        f"{compte(n, 'article actif', 'articles actifs')} disponible{'' if n < 2 else 's'} "
+        f"nulle part{detail} : au propriétaire de les affecter (filtre « Disponibles "
+        "nulle part » de la liste Produits).",
+    )]
+
+
+def lots_incoherents():
+    """
+    Les deux invariants des lots (`apps.inventory.coherence_lots`) et les lots
+    périmés encore en rayon.
+
+    Une paire qui porte plus en lots qu'en stock ferait sortir, par une vente
+    ou un retrait de périmés, une marchandise absente ; un registre qui ne
+    retombe pas sur la quantité de son lot ne prouve plus rien. Les deux se
+    réparent par `reparer_lots`. Un lot périmé qui porte encore une quantité
+    n'est pas une incohérence, c'est une marchandise à retirer (page
+    « Péremptions ») : il est compté, en avertissement.
+    """
+    from apps.inventory import coherence_lots
+
+    constats = []
+    derives = len(coherence_lots.lots_au_dela_du_stock())
+    faux = coherence_lots.registres_faux().count()
+    if derives or faux:
+        morceaux = []
+        if derives:
+            morceaux.append(compte(derives, 'paire dont les lots dépassent le stock',
+                                   'paires dont les lots dépassent le stock'))
+        if faux:
+            morceaux.append(compte(faux, 'registre de lot faux', 'registres de lot faux'))
+        constats.append(Constat(
+            AVERTISSEMENT, 'lots',
+            f"{' et '.join(morceaux)}. Lancez `reparer_lots`.",
+        ))
+    else:
+        constats.append(Constat(OK, 'lots', "Lots et registre cohérents."))
+
+    perimes = coherence_lots.lots_perimes_porteurs().count()
+    if perimes:
+        constats.append(Constat(
+            AVERTISSEMENT, 'péremption',
+            f"{compte(perimes, 'lot périmé', 'lots périmés')} encore en rayon : "
+            "à retirer depuis la page « Péremptions ».",
+        ))
+    return constats
+
+
 VERIFICATIONS = (
     migrations_en_attente,
     modeles_sans_migration,
@@ -389,6 +483,9 @@ VERIFICATIONS = (
     ventes_sans_sortie_de_stock,
     depenses_payees_sans_sortie,
     categories_a_confirmer,
+    stock_hors_assortiment,
+    articles_nulle_part,
+    lots_incoherents,
 )
 
 

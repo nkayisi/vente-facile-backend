@@ -188,6 +188,18 @@ class PullTable:
     #: │ ventes comprises) pour un enfant ajouté à une petite table.        │
     #: └────────────────────────────────────────────────────────────────────┘
     revision: int = 0
+    #: Capacité qu'un client doit DÉCLARER pour voir cette table au manifeste
+    #: et à la sonde (`capacites=` en paramètre, ou dans le corps de la sonde).
+    #:
+    #: ┌────────────────────────────────────────────────────────────────────┐
+    #: │ UNE TABLE INCONNUE FAIT ÉCHOUER LE TIRAGE D'UN TERMINAL ANCIEN.    │
+    #: │                                                                    │
+    #: │ Il insère les lignes d'une table qu'il n'a pas : « no such table », │
+    #: │ en rouge, à chaque cycle. Une table nouvelle n'est donc listée     │
+    #: │ qu'au client qui déclare la connaître ; les autres continuent comme │
+    #: │ avant. La page elle-même reste servie à qui la demande.            │
+    #: └────────────────────────────────────────────────────────────────────┘
+    capacite: str = None
 
     def get_model(self):
         app_label, model_name = self.model.split('.')
@@ -745,7 +757,10 @@ REQUISITION_CHILDREN = (
 PULL_TABLES = (
     # -- identité et paramètres, indispensables au premier écran
     PullTable('organizations', 'organizations.Organization', org_field='id', soft_delete=True),
-    PullTable('organization_settings', 'settings.OrganizationSettings'),
+    # `revision=1` (2026-12-09) : `expiry_warning_days` est une colonne neuve, et
+    # l'ajouter ne déplace aucun `updated_at` : sans révision, un terminal déjà
+    # synchronisé ne la recevrait jamais et garderait la fenêtre par défaut.
+    PullTable('organization_settings', 'settings.OrganizationSettings', revision=1),
     PullTable('currencies', 'settings.Currency', org_field=None),
     PullTable('organization_currencies', 'settings.OrganizationCurrency'),
     # ⚠ COLONNES FIGÉES : un terminal ancien insère les colonnes du manifeste
@@ -804,6 +819,13 @@ PULL_TABLES = (
     PullTable('price_lists', 'products.PriceList'),
     PullTable('product_prices', 'products.ProductPrice'),
     PullTable('stocks', 'inventory.Stock', warehouse_path='warehouse_id'),
+    # L'assortiment : où chaque article est DISPONIBLE, avec ou sans stock. Une
+    # ligne par paire pour toute sa vie (retirer pose une pierre tombale,
+    # rendre de nouveau disponible restaure la même ligne). `products` reste
+    # tirée en entier : c'est ce qui permet de dire, hors ligne, « cet article
+    # existe ailleurs ».
+    PullTable('product_availabilities', 'inventory.ProductAvailability', soft_delete=True,
+              warehouse_path='warehouse_id', capacite='assortiment'),
     PullTable('stock_batches', 'inventory.StockBatch', warehouse_path='warehouse_id'),
 
     # -- clients et fidélité
@@ -906,6 +928,27 @@ PULL_TABLES = (
 )
 
 PULL_TABLES_BY_NAME = {table.name: table for table in PULL_TABLES}
+
+
+def capacites_du_client(request) -> set:
+    """
+    Les capacités que le client DÉCLARE : `?capacites=a,b`, ou `capacites` dans
+    le corps (liste ou chaîne). Une valeur illisible vaut « aucune ».
+    """
+    brut = request.query_params.get('capacites')
+    if brut is None and isinstance(getattr(request, 'data', None), dict):
+        brut = request.data.get('capacites')
+    if isinstance(brut, str):
+        brut = brut.split(',')
+    if not isinstance(brut, (list, tuple)):
+        return set()
+    return {str(c).strip() for c in brut if str(c).strip()}
+
+
+def tables_du_client(request):
+    """Les tables que CE client sait recevoir : celles sans capacité, plus les siennes."""
+    capacites = capacites_du_client(request)
+    return [t for t in PULL_TABLES if t.capacite is None or t.capacite in capacites]
 
 
 def describe_table(table, row_count=None):
@@ -1124,8 +1167,9 @@ class SyncChangedTablesView(APIView):
         membership = _get_membership(request)
         organization = membership.organization
 
+        tables = tables_du_client(request)
         changed = [
-            table.name for table in PULL_TABLES
+            table.name for table in tables
             if _table_has_changes(
                 table, organization, membership,
                 # La PRÉSENCE de la clé dit « j'ai déjà tiré cette table », sa
@@ -1142,7 +1186,7 @@ class SyncChangedTablesView(APIView):
 
         return Response({
             'changed': changed,
-            'tables': len(PULL_TABLES),
+            'tables': len(tables),
             'server_time': timezone.now().isoformat(),
             'schema_version': PULL_SCHEMA_VERSION,
             # ⚠ La sonde ne voit pas un PÉRIMÈTRE qui change : une table dont le
@@ -1219,11 +1263,19 @@ class SyncManifestView(APIView):
 
     @extend_schema(
         summary="Tables à tirer, dans l'ordre",
-        parameters=[OpenApiParameter(
-            'counts', bool,
-            description="Ajoute le nombre de lignes par table, pour afficher une "
-                        "progression chiffrée pendant la première synchronisation.",
-        )],
+        parameters=[
+            OpenApiParameter(
+                'counts', bool,
+                description="Ajoute le nombre de lignes par table, pour afficher une "
+                            "progression chiffrée pendant la première synchronisation.",
+            ),
+            OpenApiParameter(
+                'capacites', str,
+                description="Capacités du client, séparées par des virgules "
+                            "(`assortiment`) : une table qui en exige une n'est listée "
+                            "qu'au client qui la déclare.",
+            ),
+        ],
         responses={200: OpenApiTypes.OBJECT},
     )
     def get(self, request):
@@ -1235,10 +1287,11 @@ class SyncManifestView(APIView):
         # Le jeton de périmètre dépend du MEMBRE : il ne peut pas vivre dans
         # `describe_table`, que `dump_pull_manifest` rend aussi, sans session.
         membership = _get_membership(request)
+        tables = tables_du_client(request)
         counts = {}
         if with_counts:
             organization = membership.organization
-            for t in PULL_TABLES:
+            for t in tables:
                 model = t.get_model()
                 queryset = _scope_to_org(model._base_manager.all(), t, organization)
                 queryset = _scope_to_warehouses(queryset, t, membership)
@@ -1256,6 +1309,6 @@ class SyncManifestView(APIView):
                 # d'affectation, qui ne touche aucune colonne.
                 {**describe_table(t, counts.get(t.name)),
                  'scope_token': scope_token(t, membership)}
-                for t in PULL_TABLES
+                for t in tables
             ],
         })

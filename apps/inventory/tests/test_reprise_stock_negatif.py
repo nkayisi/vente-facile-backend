@@ -19,6 +19,7 @@ from apps.core.management.commands.verifier_deploiement import (
     stocks_negatifs, ventes_sans_sortie_de_stock,
 )
 from apps.core.tests.migrations_harness import MigrationDataTestCase
+from apps.inventory.assortiment import rendre_disponible
 from apps.inventory.models import InventorySession, Stock, StockMovement, Warehouse
 from apps.organizations.models import OrganizationMembership
 from apps.products.models import Product
@@ -278,8 +279,9 @@ class ComptoirTests(APITestCase):
         self.assertEqual(r.status_code, status.HTTP_400_BAD_REQUEST, r.data)
 
     def test_le_catalogue_vendable_ecarte_le_consommable(self):
+        rendre_disponible(self.org, [self.savon.id, self.sachet.id], [self.boutique.id], origine='manuel')
         r = self.client.get(
-            ARTICLES, {'full_catalog': 'true', 'is_sellable': 'true', 'page_size': 50},
+            ARTICLES, {'warehouse': str(self.boutique.id), 'is_sellable': 'true', 'page_size': 50},
             **self._h(),
         )
         self.assertEqual(r.status_code, status.HTTP_200_OK, r.data)
@@ -287,14 +289,15 @@ class ComptoirTests(APITestCase):
         self.assertIn('Savon', noms)
         self.assertNotIn('Sachet', noms)
 
-    def test_le_code_barres_trouve_l_article_sans_stock_avec_tout_le_catalogue(self):
-        # Le savon n'a de rayon dans AUCUN dépôt du gérant : sans `full_catalog`
-        # la règle d'entrepôt l'écarte, avec elle le comptoir le trouve.
-        r = self.client.get(f'{ARTICLES}search-barcode/', {'barcode': '111'}, **self._h())
+    def test_le_code_barres_trouve_l_article_disponible_SANS_STOCK(self):
+        # Le savon n'a de rayon dans AUCUN dépôt du gérant. Indisponible dans la
+        # boutique, le comptoir dit qu'il existe ailleurs ; disponible, il le
+        # trouve, stock ou pas.
+        params = {'barcode': '111', 'warehouse': str(self.boutique.id)}
+        r = self.client.get(f'{ARTICLES}search-barcode/', params, **self._h())
         self.assertEqual(r.status_code, status.HTTP_404_NOT_FOUND, r.data)
-        r = self.client.get(
-            f'{ARTICLES}search-barcode/', {'barcode': '111', 'full_catalog': 'true'},
-            **self._h(),
-        )
+        self.assertEqual(r.data['code'], 'article_ailleurs')
+        rendre_disponible(self.org, [self.savon.id], [self.boutique.id], origine='manuel')
+        r = self.client.get(f'{ARTICLES}search-barcode/', params, **self._h())
         self.assertEqual(r.status_code, status.HTTP_200_OK, r.data)
         self.assertEqual(r.data['name'], 'Savon')

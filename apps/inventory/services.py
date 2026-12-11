@@ -11,381 +11,10 @@ from .models import InventoryCount, Stock, StockBatch, StockMovement
 from apps.core.clock import maintenant
 
 
-class BatchAllocation:
-    """Représente une allocation de quantité depuis un lot."""
-    def __init__(self, batch: StockBatch, quantity: Decimal, cost_price: Decimal):
-        self.batch = batch
-        self.quantity = quantity
-        self.cost_price = cost_price
-    
-    @property
-    def total_cost(self) -> Decimal:
-        return (self.quantity * self.cost_price).quantize(Decimal('0.01'))
-
-
-class FIFOService:
-    """
-    Service pour la gestion FIFO (First In First Out) des lots de produits.
-    
-    Lors d'une vente, les lots les plus anciens (received_at) sont utilisés en premier.
-    Pour les produits périssables, les lots avec la date d'expiration la plus proche
-    sont utilisés en priorité (FEFO - First Expired First Out).
-    """
-    
-    @staticmethod
-    def get_available_batches(
-        organization,
-        product,
-        warehouse,
-        variant=None,
-        exclude_expired: bool = True,
-        use_fefo: bool = False
-    ) -> List[StockBatch]:
-        """
-        Récupère les lots disponibles pour un produit, triés par FIFO ou FEFO.
-        
-        Args:
-            organization: Organisation
-            product: Produit
-            warehouse: Entrepôt
-            variant: Variante du produit (optionnel)
-            exclude_expired: Exclure les lots expirés
-            use_fefo: Utiliser FEFO (First Expired First Out) au lieu de FIFO
-        
-        Returns:
-            Liste des lots triés par ordre de priorité
-        """
-        queryset = StockBatch.objects.filter(
-            organization=organization,
-            product=product,
-            warehouse=warehouse,
-            quantity__gt=0
-        )
-        
-        if variant:
-            queryset = queryset.filter(variant=variant)
-        else:
-            queryset = queryset.filter(variant__isnull=True)
-        
-        if exclude_expired:
-            today = timezone.localdate()
-            queryset = queryset.filter(
-                Q(expiry_date__isnull=True) | Q(expiry_date__gte=today)
-            )
-        
-        if use_fefo:
-            # FEFO: Les lots qui expirent bientôt en premier, puis par date de réception
-            # Les lots sans date d'expiration sont traités en dernier
-            queryset = queryset.order_by(
-                F('expiry_date').asc(nulls_last=True),
-                'received_at'
-            )
-        else:
-            # FIFO: Les lots reçus en premier sont utilisés en premier
-            queryset = queryset.order_by('received_at')
-        
-        return list(queryset)
-    
-    @staticmethod
-    def allocate_quantity(
-        organization,
-        product,
-        warehouse,
-        quantity_needed: Decimal,
-        variant=None,
-        exclude_expired: bool = True,
-        use_fefo: bool = False
-    ) -> Tuple[List[BatchAllocation], Decimal]:
-        """
-        Alloue une quantité depuis les lots disponibles en utilisant FIFO/FEFO.
-        
-        Args:
-            organization: Organisation
-            product: Produit
-            warehouse: Entrepôt
-            quantity_needed: Quantité à allouer
-            variant: Variante du produit (optionnel)
-            exclude_expired: Exclure les lots expirés
-            use_fefo: Utiliser FEFO au lieu de FIFO
-        
-        Returns:
-            Tuple (liste des allocations, quantité non allouée)
-        """
-        batches = FIFOService.get_available_batches(
-            organization=organization,
-            product=product,
-            warehouse=warehouse,
-            variant=variant,
-            exclude_expired=exclude_expired,
-            use_fefo=use_fefo
-        )
-        
-        allocations = []
-        remaining = quantity_needed
-        
-        for batch in batches:
-            if remaining <= 0:
-                break
-            
-            # Quantité à prendre de ce lot
-            take_quantity = min(batch.quantity, remaining)
-            
-            allocations.append(BatchAllocation(
-                batch=batch,
-                quantity=take_quantity,
-                cost_price=batch.cost_price
-            ))
-            
-            remaining -= take_quantity
-        
-        return allocations, remaining
-    
-    @staticmethod
-    def calculate_weighted_cost(allocations: List[BatchAllocation]) -> Decimal:
-        """
-        Calcule le coût moyen pondéré des allocations.
-        
-        Args:
-            allocations: Liste des allocations de lots
-        
-        Returns:
-            Coût moyen pondéré
-        """
-        if not allocations:
-            return Decimal('0.00')
-        
-        total_quantity = sum(a.quantity for a in allocations)
-        if total_quantity == 0:
-            return Decimal('0.00')
-        
-        total_cost = sum(a.total_cost for a in allocations)
-        return (total_cost / total_quantity).quantize(Decimal('0.01'))
-    
-    @staticmethod
-    @transaction.atomic
-    def consume_from_batches(
-        organization,
-        product,
-        warehouse,
-        quantity: Decimal,
-        variant=None,
-        reference_type: str = 'sale',
-        reference_id: str = None,
-        user=None,
-        notes: str = '',
-        exclude_expired: bool = True,
-        use_fefo: bool = False
-    ) -> Tuple[List[BatchAllocation], Decimal]:
-        """
-        Consomme une quantité depuis les lots en utilisant FIFO/FEFO.
-        Met à jour les quantités des lots et crée les mouvements de stock.
-        
-        Args:
-            organization: Organisation
-            product: Produit
-            warehouse: Entrepôt
-            quantity: Quantité à consommer
-            variant: Variante du produit (optionnel)
-            reference_type: Type de référence (sale, transfer, etc.)
-            reference_id: ID de la référence
-            user: Utilisateur effectuant l'opération
-            notes: Notes additionnelles
-            exclude_expired: Exclure les lots expirés
-            use_fefo: Utiliser FEFO au lieu de FIFO
-        
-        Returns:
-            Tuple (liste des allocations consommées, quantité non consommée)
-        """
-        # Verrouiller les lots pour éviter les conflits
-        batches = StockBatch.objects.select_for_update().filter(
-            organization=organization,
-            product=product,
-            warehouse=warehouse,
-            quantity__gt=0
-        )
-        
-        if variant:
-            batches = batches.filter(variant=variant)
-        else:
-            batches = batches.filter(variant__isnull=True)
-        
-        if exclude_expired:
-            today = timezone.localdate()
-            batches = batches.filter(
-                Q(expiry_date__isnull=True) | Q(expiry_date__gte=today)
-            )
-        
-        if use_fefo:
-            batches = batches.order_by(F('expiry_date').asc(nulls_last=True), 'received_at')
-        else:
-            batches = batches.order_by('received_at')
-        
-        allocations = []
-        remaining = quantity
-        
-        for batch in batches:
-            if remaining <= 0:
-                break
-            
-            take_quantity = min(batch.quantity, remaining)
-            quantity_before = batch.quantity
-            
-            # Mettre à jour la quantité du lot
-            batch.quantity -= take_quantity
-            batch.save(update_fields=['quantity'])
-            
-            allocations.append(BatchAllocation(
-                batch=batch,
-                quantity=take_quantity,
-                cost_price=batch.cost_price
-            ))
-            
-            remaining -= take_quantity
-        
-        return allocations, remaining
-    
-    @staticmethod
-    @transaction.atomic
-    def add_to_batch(
-        organization,
-        product,
-        warehouse,
-        quantity: Decimal,
-        cost_price: Decimal,
-        batch_number: str = None,
-        variant=None,
-        location=None,
-        expiry_date=None,
-        manufacturing_date=None,
-        notes: str = '',
-        user=None
-    ) -> StockBatch:
-        """
-        Ajoute du stock à un lot existant ou crée un nouveau lot.
-        
-        Args:
-            organization: Organisation
-            product: Produit
-            warehouse: Entrepôt
-            quantity: Quantité à ajouter
-            cost_price: Prix de revient unitaire
-            batch_number: Numéro de lot (auto-généré si non fourni)
-            variant: Variante du produit (optionnel)
-            location: Emplacement dans l'entrepôt (optionnel)
-            expiry_date: Date d'expiration (optionnel)
-            manufacturing_date: Date de fabrication (optionnel)
-            notes: Notes additionnelles
-            user: Utilisateur effectuant l'opération
-        
-        Returns:
-            Le lot créé ou mis à jour
-        """
-        if not batch_number:
-            # Générer un numéro de lot automatique unique pour l'organisation
-            from apps.core.utils import ReferenceGenerator
-            batch_number = ReferenceGenerator.generate_batch_number(organization)
-        
-        # Chercher un lot existant avec le même numéro
-        batch, created = StockBatch.objects.select_for_update().get_or_create(
-            organization=organization,
-            product=product,
-            warehouse=warehouse,
-            variant=variant,
-            batch_number=batch_number,
-            defaults={
-                'quantity': Decimal('0.000'),
-                'cost_price': cost_price,
-                'location': location,
-                'expiry_date': expiry_date,
-                'manufacturing_date': manufacturing_date,
-                'notes': notes
-            }
-        )
-        
-        if not created:
-            # Mettre à jour le coût moyen pondéré si le lot existe déjà
-            if batch.quantity > 0:
-                total_existing = batch.quantity * batch.cost_price
-                total_incoming = quantity * cost_price
-                batch.cost_price = (
-                    (total_existing + total_incoming) / (batch.quantity + quantity)
-                ).quantize(Decimal('0.01'))
-            else:
-                batch.cost_price = cost_price
-            
-            # Mettre à jour l'emplacement si fourni
-            if location:
-                batch.location = location
-            
-            # Mettre à jour la date d'expiration si fournie
-            if expiry_date:
-                batch.expiry_date = expiry_date
-            if manufacturing_date:
-                batch.manufacturing_date = manufacturing_date
-        
-        batch.quantity += quantity
-        batch.save()
-        
-        return batch
-    
-    @staticmethod
-    def get_expiring_batches(
-        organization,
-        days_ahead: int = 30,
-        warehouse=None
-    ) -> List[StockBatch]:
-        """
-        Récupère les lots qui vont expirer dans les prochains jours.
-        
-        Args:
-            organization: Organisation
-            days_ahead: Nombre de jours à vérifier
-            warehouse: Entrepôt spécifique (optionnel)
-        
-        Returns:
-            Liste des lots qui vont expirer
-        """
-        today = timezone.localdate()
-        expiry_limit = today + timezone.timedelta(days=days_ahead)
-        
-        queryset = StockBatch.objects.filter(
-            organization=organization,
-            quantity__gt=0,
-            expiry_date__isnull=False,
-            expiry_date__lte=expiry_limit,
-            expiry_date__gte=today  # Pas encore expirés
-        ).select_related('product', 'warehouse')
-        
-        if warehouse:
-            queryset = queryset.filter(warehouse=warehouse)
-        
-        return list(queryset.order_by('expiry_date'))
-    
-    @staticmethod
-    def get_expired_batches(organization, warehouse=None) -> List[StockBatch]:
-        """
-        Récupère les lots expirés avec du stock restant.
-        
-        Args:
-            organization: Organisation
-            warehouse: Entrepôt spécifique (optionnel)
-        
-        Returns:
-            Liste des lots expirés
-        """
-        today = timezone.localdate()
-        
-        queryset = StockBatch.objects.filter(
-            organization=organization,
-            quantity__gt=0,
-            expiry_date__isnull=False,
-            expiry_date__lt=today
-        ).select_related('product', 'warehouse')
-        
-        if warehouse:
-            queryset = queryset.filter(warehouse=warehouse)
-        
-        return list(queryset.order_by('expiry_date'))
+# Les lots ne s'écrivent plus ici : voir `apps.inventory.lots`, seul écrivain
+# de `StockBatch.quantity`, et son registre (`StockBatchEntry`). L'ancien
+# `FIFOService` ignorait le reste qu'il ne pouvait pas prendre, sautait les lots
+# périmés en laissant la vente passer, et écrasait la date d'un lot réemployé.
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +77,11 @@ def ship_transfer(transfer, user):
             transfer.items.values_list('product_id', flat=True),
         )
         # Déduire le stock de l'entrepôt source
+        from apps.inventory.assortiment import exiger_disponible_ici
+
         for item in transfer.items.select_related('product').all():
+            # Verrou de disponibilité AVANT la ligne de stock (ordre des verrous).
+            exiger_disponible_ici(item.product_id, transfer.source_warehouse_id)
             product_cost = item.product.cost_price if item.product.cost_price else Decimal('0.00')
             stock, created = Stock.objects.select_for_update().get_or_create(
                 organization=transfer.organization,
@@ -485,6 +118,18 @@ def ship_transfer(transfer, user):
                     reference_id=transfer.id,
                 )
 
+            # Les lots suivent la marchandise : pris AVANT `stock.save()` (la
+            # part non couverte se lit sur le stock d'avant), et retrouvés par
+            # la ligne du transfert à la réception ou à l'annulation.
+            from . import lots
+
+            prises = lots.sortir(
+                organization=transfer.organization, product=item.product,
+                variant=item.variant, warehouse=transfer.source_warehouse,
+                quantite=item.quantity_requested, ordre=lots.VENTE, user=user,
+                line_id=item.id, notes=f"Transfert {transfer.reference}",
+            )
+
             PackagingService.apply_base_delta(
                 stock, item.product,
                 -item.quantity_requested,
@@ -494,7 +139,7 @@ def ship_transfer(transfer, user):
             stock.save()
 
             # Créer le mouvement sortant
-            StockMovement.objects.create(
+            mouvement = StockMovement.objects.create(
                 organization=transfer.organization,
                 product=item.product,
                 variant=item.variant,
@@ -510,8 +155,10 @@ def ship_transfer(transfer, user):
                 reference_type='stock_transfer',
                 reference_id=transfer.id,
                 notes=f"Transfert {transfer.reference}",
-                created_by=user
+                created_by=user,
+                batch=lots.lot_principal(prises),
             )
+            lots.rattacher(prises, mouvement)
 
             item.quantity_shipped = item.quantity_requested
             item.save()
@@ -635,7 +282,13 @@ def receive_transfer(transfer, user, received_items=None):
             ).first()
             source_avg_cost = source_stock.avg_cost if source_stock and source_stock.avg_cost > 0 else product_cost
             
-            # Ajouter au stock destination avec verrouillage
+            # Ajouter au stock destination avec verrouillage. L'assortiment est
+            # vérifié à la création du transfert, et un retrait est bloqué tant
+            # qu'il est en route : ce contrôle prend surtout le verrou, AVANT la
+            # ligne de stock. La réception ne rend rien disponible d'office.
+            from apps.inventory.assortiment import exiger_disponible_ici
+
+            exiger_disponible_ici(item.product_id, transfer.destination_warehouse_id, verbe='le recevoir')
             stock, created = Stock.objects.select_for_update().get_or_create(
                 organization=transfer.organization,
                 product=item.product,
@@ -669,12 +322,25 @@ def receive_transfer(transfer, user, received_items=None):
             PackagingService.touch(stock)
             stock.save()
 
+            # Les lots arrivent avec la marchandise : même numéro, même date,
+            # même coût. Ce qui n'est pas reçu, ou n'avait pas de lot à la
+            # source, arrive sans date.
+            from . import lots
+
+            prises_recues = lots.crediter_transfert(
+                organization=transfer.organization, line_id=item.id,
+                recu=received_qty, product=item.product, variant=item.variant,
+                destination=transfer.destination_warehouse, user=user,
+                notes=f"Transfert {transfer.reference}",
+            )
+
             # Créer le mouvement entrant
-            StockMovement.objects.create(
+            mouvement_recu = StockMovement.objects.create(
                 organization=transfer.organization,
                 product=item.product,
                 variant=item.variant,
                 warehouse=transfer.destination_warehouse,
+                batch=lots.lot_principal(prises_recues),
                 movement_type='transfer_in',
                 quantity=received_qty,
                 unit_cost=source_avg_cost,
@@ -693,6 +359,7 @@ def receive_transfer(transfer, user, received_items=None):
                 notes=f"Transfert {transfer.reference}",
                 created_by=user
             )
+            lots.rattacher(prises_recues, mouvement_recu)
         
         transfer.status = 'completed'
         transfer.received_at = maintenant()
@@ -720,7 +387,16 @@ def cancel_transfer(transfer, user):
                 transfer.organization, transfer.source_warehouse_id,
                 transfer.items.values_list('product_id', flat=True),
             )
+            from apps.inventory.assortiment import retablir_si_retire
+            from apps.inventory.models import ProductAvailabilityEvent
+
             for item in transfer.items.select_related('product').all():
+                # Remise CORRECTIVE : la marchandise revient à la source.
+                retablir_si_retire(
+                    transfer.organization_id, item.product_id, transfer.source_warehouse_id,
+                    user=user, reference=transfer.reference or '',
+                    origine=ProductAvailabilityEvent.Origine.CORRECTION_ANNULATION_TRANSFERT,
+                )
                 product_cost = item.product.cost_price if item.product.cost_price else Decimal('0.00')
                 stock, created = Stock.objects.select_for_update().get_or_create(
                     organization=transfer.organization,
@@ -752,12 +428,22 @@ def cancel_transfer(transfer, user):
                 stock.save()
 
                 # Créer le mouvement de retour
+                # Les lots source retrouvent exactement ce que l'expédition
+                # leur avait pris.
+                from . import lots
+
+                prises_rendues = lots.rendre(
+                    line_id=item.id, user=user,
+                    notes=f"Annulation transfert {transfer.reference}",
+                )
+
                 if quantity_to_restore > 0:
-                    StockMovement.objects.create(
+                    mouvement_rendu = StockMovement.objects.create(
                         organization=transfer.organization,
                         product=item.product,
                         variant=item.variant,
                         warehouse=transfer.source_warehouse,
+                        batch=lots.lot_principal(prises_rendues),
                         movement_type='transfer_in',
                         quantity=quantity_to_restore,
                         quantity_before=quantity_before,
@@ -770,6 +456,7 @@ def cancel_transfer(transfer, user):
                         notes=f"Annulation transfert {transfer.reference}",
                         created_by=user
                     )
+                    lots.rattacher(prises_rendues, mouvement_rendu)
         
         transfer.status = 'cancelled'
         transfer.save()
@@ -798,7 +485,10 @@ def approve_adjustment(adjustment, user):
             adjustment.items.values_list('product_id', flat=True),
         )
         # Appliquer les ajustements
+        from apps.inventory.assortiment import exiger_disponible_ici
+
         for item in adjustment.items.select_related('product').all():
+            exiger_disponible_ici(item.product_id, adjustment.warehouse_id, verbe="l'ajuster")
             product_cost = item.product.cost_price if item.product.cost_price else Decimal('0.00')
             stock, created = Stock.objects.select_for_update().get_or_create(
                 organization=adjustment.organization,
@@ -828,6 +518,20 @@ def approve_adjustment(adjustment, user):
             # Le comptage physique fait foi sur les DEUX canaux : « j'ai
             # compté 3 casiers et 2 bouteilles » se pose tel quel, sans
             # repasser par une division. `reconcile` réaligne `quantity`.
+            # Les lots, AVANT d'écrire le comptage : un manquant (constaté
+            # après − avant, pas l'écart relevé à la création) sort d'abord ce
+            # qui ne se vend plus. Un surplus n'a pas de date connue : il reste
+            # hors lot.
+            from . import lots
+
+            prises = lots.sortir(
+                organization=adjustment.organization, product=item.product,
+                variant=item.variant, warehouse=adjustment.warehouse,
+                quantite=max(Decimal('0'), quantity_before - item.quantity_counted),
+                ordre=lots.COMPTAGE, user=user, line_id=item.id,
+                notes=f"Ajustement {adjustment.reference}",
+            )
+
             stock.quantity = item.quantity_counted
             if item.counted_loose_quantity is not None:
                 stock.loose_quantity = item.counted_loose_quantity
@@ -860,11 +564,12 @@ def approve_adjustment(adjustment, user):
             package_gap = Decimal(package_gap)
 
             # Créer le mouvement
-            StockMovement.objects.create(
+            mouvement = StockMovement.objects.create(
                 organization=adjustment.organization,
                 product=item.product,
                 variant=item.variant,
                 warehouse=adjustment.warehouse,
+                batch=lots.lot_principal(prises),
                 movement_type=movement_type,
                 quantity=item.quantity_difference,
                 unit_cost=item.unit_cost,
@@ -878,6 +583,7 @@ def approve_adjustment(adjustment, user):
                 notes=f"Ajustement {adjustment.reference}: {adjustment.get_adjustment_type_display()}",
                 created_by=user
             )
+            lots.rattacher(prises, mouvement)
         
         adjustment.status = 'approved'
         adjustment.approved_by = user
@@ -1205,6 +911,17 @@ def validate_inventory_session(session, user):
                 stock.avg_cost = cout
 
             avant = stock.quantity
+            # Un manquant d'inventaire sort d'abord ce qui ne se vend plus ; un
+            # surplus reste sans date. Avant `stock.save()`, comme toute sortie.
+            from . import lots
+
+            prises = lots.sortir(
+                organization=session.organization, product=ligne.product,
+                variant=ligne.variant, warehouse=session.warehouse,
+                quantite=max(Decimal('0'), avant - ligne.quantity_counted),
+                ordre=lots.COMPTAGE, user=user, line_id=ligne.id,
+                notes=f"Inventaire {session.reference}",
+            )
             stock.quantity = ligne.quantity_counted
             if ligne.packaging_factor:
                 stock.loose_quantity = ligne.counted_loose_quantity
@@ -1215,11 +932,12 @@ def validate_inventory_session(session, user):
             stock.last_movement_at = timezone.now()
             stock.save()
 
-            StockMovement.objects.create(
+            mouvement = StockMovement.objects.create(
                 organization=session.organization,
                 product=ligne.product,
                 variant=ligne.variant,
                 warehouse=session.warehouse,
+                batch=lots.lot_principal(prises),
                 movement_type=(
                     'adjustment_in' if ligne.quantity_difference > 0
                     else 'adjustment_out'
@@ -1233,6 +951,7 @@ def validate_inventory_session(session, user):
                 notes=f"Inventaire {session.reference}: {session.name}",
                 created_by=user,
             )
+            lots.rattacher(prises, mouvement)
 
         session.status = 'validated'
         session.is_stock_locked = False

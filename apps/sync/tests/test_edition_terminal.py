@@ -91,14 +91,25 @@ class ModificationArticleTests(_EditionBase):
         self.ailleurs.refresh_from_db()
         self.assertEqual(self.ailleurs.selling_price, Decimal('5000.00'))
 
-    def test_un_article_non_suivi_reste_modifiable_partout(self):
-        # La règle du back-office : un article sans suivi de stock n'appartient
-        # à aucun dépôt, il est visible de tous.
+    def test_un_article_non_suivi_suit_la_meme_regle(self):
+        # L'assortiment : un article sans suivi de stock n'est plus visible de
+        # tous. Disponible dans le dépôt du gérant, il se modifie ; disponible
+        # nulle part, il est introuvable pour lui, comme un article suivi.
+        from apps.inventory.assortiment import rendre_disponible
+
         service = Product.objects.create(
             organization=self.org, name='Livraison', slug='livraison', sku='SRV-1',
             selling_price=Decimal('500.00'), cost_price=Decimal('0'), track_inventory=False,
         )
-        self._verdict(self._journal('product.update', {'id': str(service.id), 'name': 'Livraison express'}))
+        self._verdict(
+            self._journal('product.update', {'id': str(service.id), 'name': 'Livraison express'}),
+            attendu='rejected',
+        )
+        rendre_disponible(self.org, [service.id], [self.warehouse.id], origine='manuel')
+        self._verdict(self._journal(
+            'product.update', {'id': str(service.id), 'name': 'Livraison express'},
+            op_id='44444444-4444-4444-8444-444444444444',
+        ))
         service.refresh_from_db()
         self.assertEqual(service.name, 'Livraison express')
 

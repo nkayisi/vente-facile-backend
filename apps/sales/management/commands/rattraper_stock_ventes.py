@@ -90,8 +90,12 @@ class Command(BaseCommand):
             # Chaque vente dans SA transaction : une ligne qui refuse - stock
             # négatif interdit sur son entrepôt - ne doit pas condamner les
             # autres. C'est la doctrine du journal de synchronisation.
+            # ⚠ Une vente d'hier se rattrape même si son lot a périmé depuis :
+            # la marchandise est chez le client, refuser n'effacerait rien.
+            from apps.inventory.peremption import tolerance_peremption
+
             try:
-                with transaction.atomic():
+                with transaction.atomic(), tolerance_peremption(v.organization):
                     SaleStockService.apply_decrement(v, v.sold_by)
                 faits += 1
             except Exception as exc:  # noqa: BLE001 - on NOMME et on continue

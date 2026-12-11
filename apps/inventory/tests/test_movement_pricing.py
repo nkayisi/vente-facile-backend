@@ -14,9 +14,10 @@ from apps.inventory.models import Stock, StockMovement
 from apps.organizations.models import OrganizationMembership
 from apps.products.models import Product, Unit
 from apps.sales.tests._helpers import make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 
-class _MovementPricingSetup(APITestCase):
+class _MovementPricingSetup(ArticlesDisponiblesPartout, APITestCase):
 
     def setUp(self):
         ctx = make_org_with_users()

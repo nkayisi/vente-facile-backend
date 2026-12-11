@@ -61,8 +61,8 @@ class ContratDesPermissionsTests(APITestCase):
         )
         from apps.contacts.views import CustomerViewSet
         from apps.inventory.views import (
-            InventorySessionViewSet, StockAdjustmentViewSet, StockMovementViewSet,
-            StockTransferViewSet, StockViewSet,
+            InventorySessionViewSet, StockAdjustmentViewSet, StockBatchViewSet,
+            StockMovementViewSet, StockTransferViewSet, StockViewSet, WarehouseViewSet,
         )
         from apps.products.views import (
             BrandViewSet, CategoryViewSet, ProductViewSet, UnitViewSet,
@@ -84,6 +84,8 @@ class ContratDesPermissionsTests(APITestCase):
             'customer.adjust_balance': (CustomerViewSet, 'adjust_balance'),
             'stock_movement.create': (StockMovementViewSet, 'create'),
             'stock_movement.bulk_create': (StockMovementViewSet, 'bulk'),
+            'stock_batch.date': (StockBatchViewSet, 'dater'),
+            'stock_batch.correct': (StockBatchViewSet, 'corriger'),
             'stock.unpack': (StockViewSet, 'unpack'),
             'stock_transfer.create': (StockTransferViewSet, 'create'),
             'stock_transfer.approve': (StockTransferViewSet, 'approve'),
@@ -125,6 +127,10 @@ class ContratDesPermissionsTests(APITestCase):
             # Lot L12 : modifier un article ou un client depuis le terminal.
             'product.update': (ProductViewSet, 'partial_update'),
             'customer.update': (CustomerViewSet, 'partial_update'),
+            # L'assortiment : les gestes de la fiche article et de la fiche entrepôt.
+            'product.make_available': (ProductViewSet, 'make_available'),
+            'product.withdraw': (ProductViewSet, 'withdraw'),
+            'warehouse.copy_assortment': (WarehouseViewSet, 'copy_assortment'),
             'expense.create': (ExpenseViewSet, 'create'),
             'expense.submit': (ExpenseViewSet, 'submit'),
             'expense.approve': (ExpenseViewSet, 'approve'),

@@ -53,9 +53,13 @@ class _ChangedBaseTest(APITestCase):
                 return cursor, deleted_cursor
 
     def _changed(self, cursors, deleted_cursors=None):
+        # Comme le terminal d'aujourd'hui, qui déclare connaître la table des
+        # disponibilités ; un client ancien est éprouvé dans
+        # `test_assortiment_tirage.py`.
         resp = self.client.post(
             CHANGED,
-            {'cursors': cursors, 'deleted_cursors': deleted_cursors or {}},
+            {'cursors': cursors, 'deleted_cursors': deleted_cursors or {},
+             'capacites': ['assortiment']},
             format='json',
             **self._headers(),
         )

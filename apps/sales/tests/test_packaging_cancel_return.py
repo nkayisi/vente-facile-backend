@@ -14,9 +14,10 @@ from apps.inventory.packaging import PackagingService
 from apps.products.models import Product, Unit
 from apps.sales.models import RegisterSession, SaleReturn
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 
-class _CancelReturnSetup(APITestCase):
+class _CancelReturnSetup(ArticlesDisponiblesPartout, APITestCase):
 
     def setUp(self):
         ctx = make_org_with_users()

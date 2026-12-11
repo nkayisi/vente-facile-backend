@@ -139,6 +139,32 @@ class RemiseAZeroTests(APITestCase):
         self.assertFalse(Sale.objects.filter(organization=self.org).exists())
         self.assertFalse(CashMovement.objects.filter(organization=self.org).exists())
 
+    def test_elle_efface_le_REGISTRE_des_lots_contrepassations_comprises(self):
+        """
+        Une contrepassation désigne la sortie qu'elle rend, en `PROTECT` : un
+        `delete()` d'un bloc se refusait, à mi-chemin d'un geste destructeur.
+        """
+        import uuid
+
+        from apps.inventory import lots
+        from apps.inventory.models import Stock, StockBatch, StockBatchEntry
+
+        cle = dict(organization=self.org, product=self.article, variant=None,
+                   warehouse=self.d['warehouse'])
+        Stock.objects.create(**cle, quantity=Decimal('10'))
+        lots.entrer(**cle, quantite=Decimal('10'), cout=Decimal('10'))
+        ligne = uuid.uuid4()
+        lots.sortir(**cle, quantite=Decimal('4'), ordre=lots.VENTE, line_id=ligne)
+        lots.rendre(line_id=ligne)
+        self.assertTrue(
+            StockBatchEntry.objects.filter(organization=self.org, reverses__isnull=False).exists()
+        )
+
+        r = self._poster(self.d['owner'], confirmation=self.org.name)
+        self.assertEqual(r.status_code, status.HTTP_200_OK, r.data)
+        self.assertFalse(StockBatchEntry.objects.filter(organization=self.org).exists())
+        self.assertFalse(StockBatch.objects.filter(organization=self.org).exists())
+
     def test_elle_GARDE_le_catalogue_et_la_configuration(self):
         """
         La moitié du contrat : un marchand qui remet son essai à zéro veut

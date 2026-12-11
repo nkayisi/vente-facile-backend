@@ -328,7 +328,9 @@ class ContractTests(_PullBaseTest):
 
     def test_the_manifest_drives_the_client(self):
         """Le client ne code pas la liste des tables en dur."""
-        resp = self.client.get('/api/v1/sync/pull/manifest/', **self._headers())
+        resp = self.client.get(
+            '/api/v1/sync/pull/manifest/', {'capacites': 'assortiment'}, **self._headers()
+        )
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
 
         noms = [t['name'] for t in resp.data['tables']]

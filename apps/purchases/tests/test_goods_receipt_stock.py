@@ -21,9 +21,10 @@ from apps.purchases.models import (
 )
 from apps.purchases.services import GoodsReceiptStockService
 from apps.sales.tests._helpers import make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 
-class _GoodsReceiptSetup(TestCase):
+class _GoodsReceiptSetup(ArticlesDisponiblesPartout, TestCase):
     def setUp(self):
         ctx = make_org_with_users()
         self.__dict__.update(ctx)
@@ -174,7 +175,67 @@ class GoodsReceiptStockServiceTests(_GoodsReceiptSetup):
             GoodsReceiptStockService.revert(self.grn, self.owner)
 
 
-class SaleStockReservationTests(TestCase):
+class AnnulationAvecLotsTests(_GoodsReceiptSetup):
+    """
+    L'annulation d'une réception dont une partie a déjà été vendue.
+
+    ⚠ Le lot de la réception rend ce qu'il porte encore, puis le reste sort
+    des AUTRES lots. La part non couverte se lit sur le stock en base, qui n'a
+    pas encore bougé : sans retrancher ce que le lot de la réception vient de
+    rendre, elle était gonflée d'autant, la sortie la prenait au lieu d'un
+    lot, et Σ lots finissait AU-DESSUS du stock.
+    """
+
+    def test_le_reste_sort_d_un_autre_lot_et_les_lots_suivent_le_stock(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from apps.inventory import coherence_lots, lots
+        from apps.inventory.models import StockBatch
+
+        jour = timezone.localdate()
+        # 5 bidons déjà en rayon, datés (lot M).
+        Stock.objects.create(
+            organization=self.org, product=self.product, warehouse=self.warehouse,
+            quantity=Decimal('5.000'), avg_cost=Decimal('8000.00'),
+        )
+        lot_m = lots.dater(
+            organization=self.org, product=self.product, variant=None,
+            warehouse=self.warehouse,
+            lignes=[{'expiry_date': jour + timedelta(days=100), 'quantity': Decimal('5')}],
+        )[0].lot
+
+        # La réception de 5 crée son propre lot (L).
+        self.grn_item.expiry_date = jour + timedelta(days=200)
+        self.grn_item.save(update_fields=['expiry_date'])
+        GoodsReceiptStockService.apply_increment(self.grn, self.owner)
+        lot_l = StockBatch.objects.exclude(id=lot_m.id).get(product=self.product)
+
+        # 2 bidons de L vendus : le lot d'abord, le stock ensuite.
+        lots.sortir(
+            organization=self.org, product=self.product, variant=None,
+            warehouse=self.warehouse, quantite=Decimal('2'), ordre=lots.VENTE,
+            lot_choisi=lot_l,
+        )
+        stock = Stock.objects.get(product=self.product, warehouse=self.warehouse)
+        stock.quantity = Decimal('8.000')
+        stock.save()
+
+        GoodsReceiptStockService.revert(self.grn, self.owner)
+
+        stock.refresh_from_db()
+        lot_l.refresh_from_db()
+        lot_m.refresh_from_db()
+        self.assertEqual(stock.quantity, Decimal('3.000'))
+        self.assertEqual(lot_l.quantity, Decimal('0.000'))
+        # Les 2 bidons déjà vendus sortent du lot M, pas d'une part « sans lot ».
+        self.assertEqual(lot_m.quantity, Decimal('3.000'))
+        self.assertEqual(coherence_lots.lots_au_dela_du_stock(self.org.id), [])
+        self.assertEqual(list(coherence_lots.registres_faux(self.org.id)), [])
+
+
+class SaleStockReservationTests(ArticlesDisponiblesPartout, TestCase):
     """Réservation de stock sur conversion devis → vente."""
 
     def setUp(self):

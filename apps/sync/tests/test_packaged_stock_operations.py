@@ -40,11 +40,12 @@ from apps.inventory.models import (
 )
 from apps.products.models import Product, Unit
 from apps.sales.tests._helpers import make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 OPERATIONS = '/api/v1/sync/operations/'
 
 
-class _BasePackagee(APITestCase):
+class _BasePackagee(ArticlesDisponiblesPartout, APITestCase):
     """Un casier de 12 bouteilles, vendu en gros ET au détail."""
 
     def setUp(self):

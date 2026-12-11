@@ -44,6 +44,8 @@ class _ProductPackagingSetup(APITestCase):
             'cost_price': '400.00',
             'selling_price': '600.00',
             'wholesale_price': '6000.00',
+            # Un article naît disponible dans au moins un entrepôt.
+            'warehouses': [str(self.warehouse.id)],
         }
         payload.update(overrides)
         return payload
@@ -189,6 +191,7 @@ class ProductRetailOnlyRegressionTests(_ProductPackagingSetup):
             {
                 'name': 'Savon',
                 'sku': 'SAV-01',
+                'warehouses': [str(self.warehouse.id)],
                 'unit': str(self.bottle.id),
                 'cost_price': '400.00',
                 'selling_price': '800.00',
@@ -212,6 +215,7 @@ class ProductRetailOnlyRegressionTests(_ProductPackagingSetup):
             {
                 'name': 'Savon',
                 'sku': 'SAV-02',
+                'warehouses': [str(self.warehouse.id)],
                 'cost_price': '400.00',
                 'selling_price': '800.00',
                 'wholesale_price': '700.00',

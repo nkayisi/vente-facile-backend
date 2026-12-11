@@ -31,6 +31,8 @@ DISPARUS = {
     'assert_warehouse_allowed_for_membership',
     'restrict_visibility_for_membership',
     'restrict_visibility_for_request',
+    # Le stock ne décide plus de la visibilité d'un article : l'assortiment.
+    'filter_products_by_warehouse_ids',
 }
 EXIGENT_NATURE = {
     'filter_queryset_by_warehouse_ids',

@@ -22,11 +22,12 @@ from apps.inventory.models import (
 )
 from apps.products.models import Product
 from apps.sales.tests._helpers import make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 OPERATIONS = '/api/v1/sync/operations/'
 
 
-class _StockBaseTest(APITestCase):
+class _StockBaseTest(ArticlesDisponiblesPartout, APITestCase):
     def setUp(self):
         ctx = make_org_with_users()
         self.__dict__.update(ctx)

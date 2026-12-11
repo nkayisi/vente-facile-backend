@@ -25,9 +25,10 @@ from apps.products.models import Product
 from apps.purchases.models import Requisition
 from apps.purchases.services import RequisitionRefusee, create_requisition
 from apps.sales.tests._helpers import make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 
-class RequisitionsTests(APITestCase):
+class RequisitionsTests(ArticlesDisponiblesPartout, APITestCase):
     URL = '/api/v1/requisitions/'
 
     def setUp(self):

@@ -65,6 +65,14 @@ def maintenant():
     return _horloge.get() or timezone.now()
 
 
+def heure_de_l_acte():
+    """
+    L'heure de l'acte du journal en cours de rejeu, ou `None` hors rejeu (une
+    requête du back-office, où l'acte et son enregistrement sont simultanés).
+    """
+    return _horloge.get()
+
+
 @contextmanager
 def horloge_de_l_acte(quand):
     """

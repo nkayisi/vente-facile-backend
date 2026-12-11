@@ -42,6 +42,7 @@ PERMISSION_CATALOG = frozenset(
         "products.create",
         "products.delete",
         "products.edit",
+        "products.manage_availability",
         "products.view",
         "purchases.create",
         "purchases.edit",

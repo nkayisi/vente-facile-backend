@@ -471,8 +471,11 @@ class SaleItemCreateSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = SaleItem
+        # ⚠ PAS DE `batch` : le lot d'une ligne est celui que la sortie a PRIS
+        #   (`lots.sortir`, ordre de vente), jamais celui que le client désigne.
+        #   Un lot choisi au comptoir contournerait le refus des lots périmés.
         fields = [
-            'product', 'variant', 'batch',
+            'product', 'variant',
             'quantity', 'unit_price',
             'package_quantity', 'package_unit_price', 'loose_quantity',
             'discount_percentage', 'tax_rate', 'notes',
@@ -494,7 +497,7 @@ class SaleItemCreateSerializer(serializers.ModelSerializer):
         # transmet son contexte via ``many=True``, donc le helper trouve la
         # request et filtre Product/ProductVariant/StockBatch.
         from apps.core.serializer_helpers import scope_fk_to_org
-        scope_fk_to_org(self, 'product', 'variant', 'batch')
+        scope_fk_to_org(self, 'product', 'variant')
 
     def validate_tax_rate(self, value):
         if value is not None and value < 0:
@@ -1265,6 +1268,19 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
                          f"Veuillez attendre la fin de l'inventaire pour effectuer cette vente."
             })
         
+        # ┌──────────────────────────────────────────────────────────────────┐
+        # │ L'ASSORTIMENT, APRÈS LE VERROU D'INVENTAIRE ET AVANT LE STOCK.  │
+        # │                                                                  │
+        # │ Un article non disponible dans l'entrepôt de la vente ne s'y    │
+        # │ vend pas, stock ou pas. « Stock insuffisant » sur un article    │
+        # │ qui ne se vend plus ici enverrait chercher une marchandise que  │
+        # │ l'entrepôt n'a pas le droit de vendre.                           │
+        # └──────────────────────────────────────────────────────────────────┘
+        if warehouse:
+            from apps.inventory.assortiment import exiger_disponibles
+
+            exiger_disponibles(product_ids, warehouse.pk)
+
         # Vérifier le stock si nécessaire.
         # Contrôle d'ergonomie : il refuse tôt et avec un message clair, mais ne
         # garantit rien - la vérité est établie sous verrou dans
@@ -1293,6 +1309,17 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
             from django.db.models import Sum
 
             demandes = {}
+            # Les lots PÉRIMÉS de l'entrepôt, pour tous les articles de la
+            # vente, en une requête : ce qu'ils portent ne se vend pas.
+            from apps.inventory.peremption import exiger_vendable, quantites_perimees
+
+            perimes = quantites_perimees(
+                warehouse.organization_id, warehouse,
+                [
+                    (i['product'].id, getattr(i.get('variant'), 'id', None))
+                    for i in items if i['product'].track_inventory
+                ],
+            )
             for item in items:
                 product = item['product']
                 if product.track_inventory:
@@ -1325,6 +1352,17 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
                             )
                         raise serializers.ValidationError({'items': serializers.ErrorDetail(
                             message, code='stock_insuffisant',
+                        )})
+
+                    # La marchandise est là, mais une partie est PÉRIMÉE : elle
+                    # ne se vend pas, et le caissier doit savoir laquelle.
+                    from apps.core.exceptions import LotPerime
+
+                    try:
+                        exiger_vendable(product, demandes[cle], available, perimes.get(cle))
+                    except LotPerime as refus:
+                        raise serializers.ValidationError({'items': serializers.ErrorDetail(
+                            str(refus), code='lot_perime',
                         )})
 
                     # Vente en gros : on ne reconditionne pas des unités déjà
@@ -1520,7 +1558,7 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
         
         # Import pour la gestion du stock (FIFO uniquement ici ; la décrémentation
         # est centralisée dans `SaleStockService.apply_decrement` appelée plus bas).
-        from apps.inventory.services import FIFOService
+        from apps.inventory import lots
         TWO_PLACES = Decimal('0.01')
         
         # Créer les items - SaleItem.save() calcule et arrondit tous les montants
@@ -1540,26 +1578,18 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
             
             # Déterminer le cost_price via FIFO si le produit a un suivi de stock
             cost_price = product.cost_price
-            batch = item_data.get('batch')
+            batch = None
             
             if product.track_inventory and warehouse:
-                # Utiliser FIFO pour déterminer le coût réel des lots
-                allocations, _ = FIFOService.allocate_quantity(
-                    organization=org,
-                    product=product,
-                    warehouse=warehouse,
-                    quantity_needed=quantity,
-                    variant=item_data.get('variant'),
-                    exclude_expired=True,
-                    use_fefo=product.has_expiry_date if hasattr(product, 'has_expiry_date') else False
-                )
-                
-                if allocations:
-                    # Utiliser le coût moyen pondéré des lots alloués
-                    cost_price = FIFOService.calculate_weighted_cost(allocations)
-                    # Si un seul lot, l'associer à l'item
-                    if len(allocations) == 1:
-                        batch = allocations[0].batch
+                # Le coût des lots que la sortie PRENDRA, dans son ordre (en date
+                # d'abord, échéance la plus proche d'abord) : `lots.planifier`
+                # rejoue `lots.sortir` sans rien écrire.
+                plan = lots.planifier(org, product, item_data.get('variant'), warehouse, quantity)
+                cout_des_lots = lots.cout_du_plan(plan)
+                if cout_des_lots is not None:
+                    cost_price = cout_des_lots
+                    if len(plan) == 1:
+                        batch = plan[0][0]
             
             SaleItem.objects.create(
                 sale=sale,
@@ -2187,6 +2217,15 @@ class QuotationCreateSerializer(serializers.ModelSerializer):
             exiger_entrepot_actionnable(membre, entrepot.id)
         elif membre is not None:
             data['warehouse'] = entrepot_de_devis_par_defaut(membre)
+        if data.get('warehouse') is not None:
+            # Un devis se chiffre sur ce que l'entrepôt VEND : sa conversion
+            # serait refusée sur un article qui n'y est pas disponible.
+            from apps.inventory.assortiment import exiger_disponibles
+
+            exiger_disponibles(
+                [i['product'].id for i in data.get('items') or []], data['warehouse'].id,
+                verbe='le chiffrer',
+            )
         return data
 
     def create(self, validated_data):

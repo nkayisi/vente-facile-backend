@@ -7,6 +7,7 @@ elle existerait en double et rediverger ne serait qu'une question de temps.
 
 C'est tout l'objet du lot : il n'y a plus qu'un chemin d'écriture.
 """
+
 from apps.core.warehouse_scope import (
     ACTION,
     LECTURE,
@@ -17,6 +18,7 @@ from apps.core.warehouse_scope import (
     exiger_entrepot_actionnable,
     exiger_entrepot_actionnable_requete,
     exiger_entrepot_de_destination,
+    exiger_entrepot_lisible,
     filter_cash_movement_queryset,
     filter_stock_transfer_queryset,
 )
@@ -442,6 +444,60 @@ def stock_movement_create(ctx, payload):
     return {
         'server_ids': {'stock_movement': str(movement.id)},
         'authoritative': StockMovementDetailSerializer(movement).data,
+    }
+
+
+@handler('stock_batch.date', permission='stock_movements.create')
+def stock_batch_date(ctx, payload):
+    """
+    « Renseigner les dates » : range la part sans date d'un article en lots
+    datés, SANS bouger le stock. Même serializer et même service que
+    `POST /stock-batches/dater/`.
+
+    ⚠ La demande est bornée à la part sans date AU MOMENT DU REJEU : si une
+    vente poussée avant elle a consommé une partie de cette marchandise, le
+    refus est déterministe (`lot_insuffisant`), donc une quarantaine nommée.
+    """
+    from apps.inventory.gestes_lots import DatationSerializer, dater
+    from apps.inventory.serializers import StockBatchSerializer
+
+    payload.pop('id', None)
+    serializer = DatationSerializer(
+        data=payload,
+        context={'request': ctx.request, 'organization': ctx.organization},
+    )
+    serializer.is_valid(raise_exception=True)
+    rendus = dater(
+        membership=ctx.membership, user=ctx.user, donnees=serializer.validated_data,
+    )
+    return {
+        'server_ids': {'stock_batches': [str(l.id) for l in rendus]},
+        'authoritative': StockBatchSerializer(rendus, many=True).data,
+    }
+
+
+@handler('stock_batch.correct', permission='stock.adjust')
+def stock_batch_correct(ctx, payload):
+    """
+    Corrige la date ou le numéro d'un lot. Même serializer et même service que
+    `PATCH /stock-batches/{id}/corriger/`.
+    """
+    from apps.inventory.gestes_lots import CorrectionSerializer, corriger
+    from apps.inventory.models import StockBatch
+    from apps.inventory.serializers import StockBatchSerializer
+
+    _require(payload, 'id')
+    lot = _objet_de_lorg(StockBatch, ctx, payload.pop('id'), 'Lot')
+    serializer = CorrectionSerializer(data=payload)
+    serializer.is_valid(raise_exception=True)
+    lot = corriger(
+        membership=ctx.membership, user=ctx.user, lot=lot,
+        donnees=serializer.validated_data,
+    )
+    lot.refresh_from_db()
+    return {
+        'server_ids': {'stock_batch': str(lot.id)},
+        'authoritative': StockBatchSerializer(lot).data,
     }
 
 
@@ -1050,22 +1106,57 @@ def product_create(ctx, payload):
     serveur refuserait le second - refus déterministe, donc quarantaine, avec
     le message qui va bien.
     """
+    from apps.inventory.models import ProductAvailabilityEvent
     from apps.products.serializers import ProductCreateSerializer, ProductDetailSerializer
     from apps.products.services import create_product
 
     local_id = payload.pop('id', None)
-    serializer = ProductCreateSerializer(data=payload, context={'request': ctx.request})
+    origine = None
+    sans_entrepot = False
+    if 'warehouses' not in payload:
+        # ┌──────────────────────────────────────────────────────────────────┐
+        # │ UN TERMINAL ANTÉRIEUR À L'ASSORTIMENT N'ENVOIE PAS D'ENTREPÔT.   │
+        # │                                                                  │
+        # │ Refuser ferait partir en quarantaine chaque article qu'il crée.  │
+        # │ L'article naît disponible là où l'auteur AGIT (tous les          │
+        # │ entrepôts actifs pour le propriétaire), et l'origine le dit.     │
+        # │                                                                  │
+        # │ Sans aucun entrepôt actif où agir (un gérant dont le seul dépôt  │
+        # │ est désactivé), il naît disponible NULLE PART, et le propriétaire│
+        # │ le trouve dans « Disponibles nulle part » : refuser le ferait    │
+        # │ partir en quarantaine sur « Choisissez au moins un entrepôt »,   │
+        # │ un champ que ce terminal n'a pas. Décision du 2026-12-11.        │
+        # └──────────────────────────────────────────────────────────────────┘
+        payload['warehouses'] = _entrepots_d_action_actifs(ctx)
+        sans_entrepot = not payload['warehouses']
+        origine = ProductAvailabilityEvent.Origine.COMPAT_TERMINAL
+    serializer = ProductCreateSerializer(
+        data=payload,
+        context={'request': ctx.request, 'assortiment_facultatif': sans_entrepot},
+    )
     serializer.is_valid(raise_exception=True)
     produit = create_product(
         serializer,
         organization=ctx.organization,
         user=ctx.user,
         local_id=local_id,
+        origine=origine,
     )
     return {
         'server_ids': {'product': str(produit.id)},
         'authoritative': ProductDetailSerializer(produit).data,
     }
+
+
+def _entrepots_d_action_actifs(ctx):
+    """Les entrepôts ACTIFS où l'auteur peut agir (tous, pour le propriétaire)."""
+    from apps.inventory.models import Warehouse
+
+    entrepots = Warehouse.objects.filter(organization=ctx.organization, is_active=True)
+    autorises = entrepots_actionnables(ctx.membership) if ctx.membership else None
+    if autorises is not None:
+        entrepots = entrepots.filter(id__in=autorises)
+    return [str(i) for i in entrepots.values_list('id', flat=True)]
 
 
 def _referentiel_create(ctx, payload, modele, serializer_classe, cle):
@@ -1199,16 +1290,16 @@ def product_update(ctx, payload):
     │ LE PÉRIMÈTRE ENTREPÔT EST CELUI DE LA VUE, ET IL SE DIT ICI.             │
     │                                                                          │
     │ `ProductViewSet.get_queryset` borne un `partial_update` aux articles     │
-    │ suivis dans un dépôt du membre (`filter_products_by_warehouse_ids`) :    │
-    │ un gérant de la boutique A ne retarife pas un article qui n'existe que   │
-    │ dans la boutique B. `_referentiel_update` ne connaît que l'organisation : │
-    │ sans ce filtre, le terminal ouvrirait ce que le back-office refuse.      │
+    │ DISPONIBLES dans un dépôt d'action du membre (l'assortiment) : un gérant │
+    │ de la boutique A ne retarife pas un article qui n'existe que dans la     │
+    │ boutique B. `_referentiel_update` ne connaît que l'organisation : sans   │
+    │ ce filtre, le terminal ouvrirait ce que le back-office refuse.           │
     └──────────────────────────────────────────────────────────────────────────┘
 
     Aucun `updated_by` : `Product` n'a pas ce champ, et `AuditMixin` ne le pose
     que si le modèle le porte.
     """
-    from apps.core.warehouse_scope import filter_products_by_warehouse_ids
+    from apps.inventory.assortiment import filtrer_disponibles
     from apps.products.models import Product
     from apps.products.serializers import ProductDetailSerializer, ProductUpdateSerializer
 
@@ -1220,7 +1311,7 @@ def product_update(ctx, payload):
             details={'id': ['Ce champ est requis.']},
         )
     autorises = entrepots_actionnables(ctx.membership) if ctx.membership else None
-    produit = filter_products_by_warehouse_ids(
+    produit = filtrer_disponibles(
         Product.objects.filter(organization=ctx.organization), autorises,
     ).filter(id=identifiant).first()
     if produit is None:
@@ -1236,6 +1327,112 @@ def product_update(ctx, payload):
     return {
         'server_ids': {'product': str(produit.id)},
         'authoritative': ProductDetailSerializer(produit).data,
+    }
+
+
+# ── L'assortiment ─────────────────────────────────────────────────────────────
+#
+# Les trois gestes de la fiche article et de la fiche entrepôt, par les MÊMES
+# services que le back-office (`apps/inventory/assortiment.py`) : le droit et
+# l'entrepôt d'action par `exiger_gestion`, puis le geste, tracé. Aucune règle
+# n'est réécrite ici.
+
+
+def _entrepots_du_corps(payload, cle='warehouses'):
+    entrepots = payload.get(cle)
+    if not isinstance(entrepots, list) or not entrepots:
+        raise OperationRejected(
+            "Choisissez au moins un entrepôt.", code='missing_fields',
+            details={cle: ['Choisissez au moins un entrepôt.']},
+        )
+    return list(dict.fromkeys(str(w) for w in entrepots))
+
+
+def _article_de_lorg(ctx, identifiant):
+    from apps.products.models import Product
+
+    return _objet_de_lorg(Product, ctx, identifiant, 'Article')
+
+
+@handler('product.make_available', permission='products.manage_availability')
+def product_make_available(ctx, payload):
+    """
+    Rend un article disponible dans un ou plusieurs entrepôts : « Rendre
+    disponible ici », la section Disponibilité de la fiche, l'action groupée
+    (`groupe: true`, une opération par article). Rejouer est sans effet : une
+    paire déjà disponible n'écrit rien.
+    """
+    from apps.inventory import assortiment
+    from apps.inventory.models import ProductAvailabilityEvent
+
+    _require(payload, 'product')
+    entrepots = _entrepots_du_corps(payload)
+    produit = _article_de_lorg(ctx, payload['product'])
+    assortiment.exiger_gestion(ctx.membership, entrepots)
+    origine = (
+        ProductAvailabilityEvent.Origine.GROUPE if payload.get('groupe')
+        else ProductAvailabilityEvent.Origine.MANUEL
+    )
+    ajoutes, deja = assortiment.rendre_disponible(
+        ctx.organization, [produit.id], entrepots, user=ctx.user, origine=origine,
+    )
+    return {
+        'server_ids': {'product': str(produit.id)},
+        'authoritative': {'ajoutes': len(ajoutes), 'deja': len(deja)},
+    }
+
+
+@handler('product.withdraw', permission='products.manage_availability')
+def product_withdraw(ctx, payload):
+    """
+    Retire un article d'UN entrepôt. Une opération par paire, donc un verdict par
+    paire : un retrait bloqué (stock, réservé, transfert en route, inventaire)
+    est REFUSÉ en nommant sa cause, sans condamner les autres.
+    """
+    from apps.inventory import assortiment
+    from apps.inventory.models import ProductAvailabilityEvent
+
+    _require(payload, 'product', 'warehouse')
+    produit = _article_de_lorg(ctx, payload['product'])
+    entrepot = str(payload['warehouse'])
+    assortiment.exiger_gestion(ctx.membership, [entrepot], champ='warehouse')
+    retires, _ = assortiment.retirer(
+        ctx.organization, [produit.id], [entrepot], user=ctx.user,
+        origine=(
+            ProductAvailabilityEvent.Origine.GROUPE if payload.get('groupe')
+            else ProductAvailabilityEvent.Origine.MANUEL
+        ),
+        tout_ou_rien=True,
+    )
+    return {
+        'server_ids': {'product': str(produit.id)},
+        'authoritative': {'retires': len(retires)},
+    }
+
+
+@handler('warehouse.copy_assortment', permission='products.manage_availability')
+def warehouse_copy_assortment(ctx, payload):
+    """
+    Rend disponibles dans `destination` tous les articles de `source`. AJOUTE
+    seulement : copier ne vide jamais l'entrepôt qu'on complète.
+    """
+    from apps.inventory.assortiment import copier_assortiment, exiger_gestion
+    from apps.inventory.models import Warehouse
+
+    _require(payload, 'source', 'destination')
+    source, destination = str(payload['source']), str(payload['destination'])
+    if source == destination:
+        raise OperationRejected(
+            'Choisissez un autre entrepôt que celui-ci.', code='invalid',
+            details={'source': ['Choisissez un autre entrepôt que celui-ci.']},
+        )
+    _objet_de_lorg(Warehouse, ctx, source, 'Entrepôt')
+    exiger_entrepot_lisible(ctx.membership, source, champ='source')
+    exiger_gestion(ctx.membership, [destination], champ='destination')
+    ajoutes = copier_assortiment(ctx.organization, source, destination, user=ctx.user)
+    return {
+        'server_ids': {'warehouse': destination},
+        'authoritative': {'ajoutes': len(ajoutes)},
     }
 
 

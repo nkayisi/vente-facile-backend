@@ -138,6 +138,10 @@ EFFACES_PAR_LA_REMISE_A_ZERO = [
     ('inventory', 'StockAdjustment'),
     ('inventory', 'StockTransferItem'),
     ('inventory', 'StockTransfer'),
+    # Le registre des lots AVANT les mouvements et les lots, qu'il référence
+    # (le lot en `PROTECT`). Il se référence aussi lui-même (une
+    # contrepassation désigne la sortie qu'elle rend) : voir `_effacer`.
+    ('inventory', 'StockBatchEntry'),
     ('inventory', 'StockMovement'),
     ('inventory', 'StockBatch'),
     ('inventory', 'Stock'),
@@ -173,6 +177,9 @@ GARDES_PAR_LA_REMISE_A_ZERO = [
     'products.Product', 'products.Category', 'products.Brand', 'products.Unit',
     'products.PriceList', 'products.ProductPrice', 'products.ProductVariant',
     'inventory.Warehouse', 'inventory.StockLocation',
+    # L'assortiment fait partie du catalogue : quels articles chaque entrepôt
+    # vend. Le remettre à zéro obligerait à tout réaffecter. Son journal suit.
+    'inventory.ProductAvailability', 'inventory.ProductAvailabilityEvent',
     'sales.Register', 'sales.PaymentMethod',
     'contacts.Customer', 'contacts.Supplier', 'contacts.SupplierProduct',
     'cashbook.IncomeCategory', 'cashbook.ExpenseCategory',
@@ -180,6 +187,31 @@ GARDES_PAR_LA_REMISE_A_ZERO = [
     'settings.OrganizationCurrency', 'settings.OrganizationSettings',
     'organizations.Branch', 'organizations.OrganizationMembership',
 ]
+
+
+def _effacer(qs) -> None:
+    """
+    Efface un ensemble de lignes, y compris quand elles se référencent en
+    `PROTECT`.
+
+    ⚠ `PROTECT` bloque la suppression d'une ligne encore désignée, MÊME par une
+    ligne effacée dans la même opération (c'est `RESTRICT` qui le permet).
+    Une écriture du registre des lots désignée par sa contrepassation
+    (`reversals`) se refuserait donc. On efface par FEUILLES : d'abord ce que
+    rien ne désigne, puis ce qui l'était, jusqu'à vider l'ensemble.
+    """
+    if not any(
+        f.name == 'reversals' for f in qs.model._meta.get_fields() if f.auto_created
+    ):
+        qs.delete()
+        return
+    while qs.exists():
+        avant = qs.count()
+        qs.filter(reversals__isnull=True).delete()
+        if qs.count() == avant:
+            # Un cycle de références : impossible en écriture normale, et
+            # mieux vaut le refus de la base qu'une boucle sans fin.
+            qs.delete()
 
 
 class RemiseAZeroRefusee(Exception):
@@ -274,7 +306,7 @@ def reset_trial_data(organization, *, confirmation: str, dry_run: bool = False) 
         if n:
             comptes[f'{app_label}.{nom}'] = n
             if not dry_run:
-                qs.delete()
+                _effacer(qs)
 
     if not dry_run:
         # ┌──────────────────────────────────────────────────────────────────┐

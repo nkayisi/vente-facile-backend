@@ -35,9 +35,10 @@ from apps.purchases.services import (
     expedier_retour, valeur_recue,
 )
 from apps.sales.tests._helpers import make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 
-class _Socle(TestCase):
+class _Socle(ArticlesDisponiblesPartout, TestCase):
     """Une commande de 5 bidons à 8 000, en CDF (devise principale de la fixture)."""
 
     def setUp(self):
@@ -401,7 +402,7 @@ class LaValorisationTests(_Socle):
         self.assertEqual(valeur_recue(grn, inclure_port=False), Decimal('0.00'))
 
 
-class LeSoldeNeCOUTE_PAS_UNE_REQUETE_PAR_LIGNE_Tests(TestCase):
+class LeSoldeNeCOUTE_PAS_UNE_REQUETE_PAR_LIGNE_Tests(ArticlesDisponiblesPartout, TestCase):
     """
     Le budget de requêtes de la liste des fournisseurs.
 
@@ -470,7 +471,7 @@ class LeSoldeNeCOUTE_PAS_UNE_REQUETE_PAR_LIGNE_Tests(TestCase):
         )
 
 
-class LeVerrouDeStockVIT_SOUS_UN_ATOMIC_Tests(TransactionTestCase):
+class LeVerrouDeStockVIT_SOUS_UN_ATOMIC_Tests(ArticlesDisponiblesPartout, TransactionTestCase):
     """
     L'approbation d'un retour verrouille `Stock`, donc elle doit être atomique.
 

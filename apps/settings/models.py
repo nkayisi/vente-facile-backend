@@ -500,7 +500,16 @@ class OrganizationSettings(TenantModel):
         default=10,
         help_text="Seuil d'alerte de stock bas"
     )
-    
+    #: Combien de jours avant la péremption d'un lot l'établissement est
+    #: prévenu. Lu par les alertes, l'écran « Péremptions » et les rapports
+    #: (`apps.inventory.peremption.fenetre`) : une seule valeur, au même
+    #: endroit, là où trois « 30 » écrits en dur se contredisaient.
+    expiry_warning_days = models.PositiveSmallIntegerField(
+        default=30,
+        validators=[MinValueValidator(1), MaxValueValidator(365)],
+        help_text="Prévenir N jours avant la péremption d'un lot",
+    )
+
     class Meta:
         db_table = 'organization_settings'
         verbose_name_plural = 'Organization settings'

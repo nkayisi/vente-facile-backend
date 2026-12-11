@@ -636,7 +636,6 @@ VENTE_FACILE = {
     'MAX_UPLOAD_SIZE_MB': 10,
     'RECEIPT_LOGO_MAX_SIZE': (200, 100),
     'LOW_STOCK_THRESHOLD_DAYS': 7,
-    'EXPIRY_WARNING_DAYS': 30,
     # Créances clients : à combien de jours de l'échéance on prévient, et à
     # quel pourcentage de la limite de crédit on alerte.
     'PAYMENT_DUE_WARNING_DAYS': 3,

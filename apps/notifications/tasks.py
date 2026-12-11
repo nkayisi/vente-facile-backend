@@ -183,15 +183,18 @@ def check_low_stock_alerts():
     n'apprenait jamais la rupture. La déduplication est désormais par (rayon,
     TYPE), et le passage de l'un à l'autre résout l'alerte précédente.
     """
+    from apps.inventory.assortiment import q_ligne_disponible
     from apps.inventory.models import Stock
     from apps.inventory.packaging import PackagingService
     from apps.notifications.models import Alert
 
     # Le critère est celui de `StockFilter` et de `lignes_proposees` : suivi,
     # seuil réel, quantité au-dessous. Trois conditions, et il faut les trois.
+    # Plus l'assortiment : un article retiré d'un entrepôt n'y est plus « bas ».
     rayons = list(
         Stock.objects
         .filter(
+            q_ligne_disponible(),
             product__is_active=True,
             product__is_deleted=False,
             product__track_inventory=True,
@@ -313,90 +316,171 @@ def check_low_stock_alerts():
 @shared_task(soft_time_limit=240, time_limit=300)
 def check_expiring_products():
     """
-    Alerte sur les lots qui approchent de leur péremption, PAR ÉTABLISSEMENT.
+    Alerte sur les lots périmés et sur ceux qui approchent de leur date, PAR
+    ÉTABLISSEMENT, et RÉSOUT ce qui ne vaut plus.
 
     ┌──────────────────────────────────────────────────────────────────────────┐
-    │ ELLE APPELAIT `alerter` PAR LOT, ET C'EST LE PROFIL QUE SON VOISIN      │
-    │ DÉCLARE CORRIGÉ.                                                         │
+    │ TROIS DÉFAUTS DE L'ANCIENNE TÂCHE, TOUS REFERMÉS ICI.                   │
     │                                                                          │
-    │ Chaque appel rejouait `membres_actifs` et son préchargement, construisait │
-    │ un `PerimetreAlertes` par membre, contrôlait l'idempotence par           │
-    │ destinataire et enfilait un envoi - plus un `EXISTS` par lot. L'encadré  │
-    │ de `check_low_stock_alerts` dit cela corrigé « par établissement » : le  │
-    │ battement VOISIN, dans le même fichier, le payait encore en entier.      │
-    │                                                                          │
-    │ Même forme que lui, donc : un `resource_id__in` pour les alertes déjà    │
-    │ actives, un lot par organisation, et la même isolation - une             │
-    │ organisation qui lève ne condamne pas les suivantes.                      │
+    │ 1. Un lot PÉRIMÉ n'était jamais signalé (`EXPIRED_PRODUCT` n'avait      │
+    │    aucun producteur) : il sortait de la fenêtre le lendemain de sa date, │
+    │    c'est-à-dire au moment précis où il devenait invendable.              │
+    │ 2. Aucune alerte ne se résolvait : un lot vidé, retiré ou corrigé       │
+    │    restait annoncé pour toujours.                                       │
+    │ 3. Une alerte ACQUITTÉE revenait le lendemain (la déduplication ne      │
+    │    lisait que les actives).                                             │
     └──────────────────────────────────────────────────────────────────────────┘
-    """
-    from django.conf import settings
 
+    La fenêtre est celle de l'établissement (`expiry_warning_days`). La clé
+    d'une alerte est (lot, type, gravité, date) : un lot qui passe de
+    « bientôt » à « périmé », dont la gravité monte, ou dont la date a été
+    corrigée, voit l'ancienne alerte RÉSOLUE et une nouvelle créée, dans le
+    même `atomic` que les créations de son organisation.
+    """
+    from django.db.models import Q
+
+    from apps.inventory import peremption
     from apps.inventory.models import StockBatch
     from apps.notifications.models import Alert
 
-    warning_days = settings.VENTE_FACILE.get('EXPIRY_WARNING_DAYS', 30)
     aujourdhui = timezone.localdate()
-    warning_date = aujourdhui + timedelta(days=warning_days)
+    types = [Alert.AlertType.EXPIRING_PRODUCT, Alert.AlertType.EXPIRED_PRODUCT]
+
+    porteurs = StockBatch.objects.filter(
+        quantity__gt=0,
+        expiry_date__isnull=False,
+        product__is_active=True,
+        product__is_deleted=False,
+        product__track_inventory=True,
+    )
+    organisations = list(
+        porteurs.order_by().values_list('organization_id', flat=True).distinct()
+    )
+    fenetres = peremption.fenetres(organisations)
+
+    # Une borne par fenêtre DISTINCTE, pas par établissement : il y en a
+    # quelques-unes au plus, et le filtre reste une seule requête.
+    par_fenetre = {}
+    for oid, jours in fenetres.items():
+        par_fenetre.setdefault(jours, []).append(oid)
+    borne = Q(pk__in=[])
+    for jours, ids in par_fenetre.items():
+        borne |= Q(
+            organization_id__in=ids,
+            expiry_date__lte=aujourdhui + timedelta(days=jours),
+        )
 
     lots = list(
-        StockBatch.objects.filter(
-            expiry_date__lte=warning_date,
-            expiry_date__gte=aujourdhui,
-            quantity__gt=0,
-        ).select_related(
-            'product', 'product__unit', 'organization', 'warehouse'
+        porteurs.filter(borne).select_related(
+            'organization', 'warehouse',
+            'product', 'product__unit', 'product__packaging_unit',
         )
-    )
-    if not lots:
-        return
+    ) if organisations else []
 
-    # Les alertes ACTIVES de ces lots, en UNE requête - et non un `EXISTS` par
-    # lot, qui était la moitié du coût.
-    deja = set(
-        Alert.objects.filter(
-            alert_type=Alert.AlertType.EXPIRING_PRODUCT,
-            resource_type='stock_batch',
-            resource_id__in=[lot.id for lot in lots],
-            status=Alert.Status.ACTIVE,
-        ).values_list('resource_id', flat=True)
-    )
+    # Toutes les alertes OUVERTES de péremption, acquittées comprises : une
+    # alerte vue n'est pas une alerte réglée, et la recréer chaque matin
+    # apprendrait à ne plus les lire.
+    ouvertes = {}
+    for alerte in Alert.objects.filter(
+        alert_type__in=types,
+        resource_type='stock_batch',
+        status__in=[Alert.Status.ACTIVE, Alert.Status.ACKNOWLEDGED],
+    ).select_related('organization'):
+        ouvertes.setdefault(alerte.resource_id, []).append(alerte)
 
+    a_resoudre = {}
     par_organisation = {}
+    vus = set()
+
     for lot in lots:
-        if lot.id in deja:
-            continue
+        vus.add(lot.id)
+        perime = lot.expiry_date < aujourdhui
         jours = (lot.expiry_date - aujourdhui).days
+        genre = (
+            Alert.AlertType.EXPIRED_PRODUCT if perime
+            else Alert.AlertType.EXPIRING_PRODUCT
+        )
+        gravite = (
+            Alert.Severity.CRITICAL if perime
+            else Alert.Severity.HIGH if jours <= 7
+            else Alert.Severity.MEDIUM
+        )
+        date_iso = lot.expiry_date.isoformat()
+
+        def _meme(a):
+            return (
+                a.alert_type == genre and a.severity == gravite
+                and (a.data or {}).get('expiry_date') == date_iso
+            )
+
+        deja = ouvertes.get(lot.id, [])
+        gardee = next((a for a in deja if _meme(a)), None)
+        # Une seule alerte ouverte par lot : toute autre se résout.
+        a_resoudre.setdefault(lot.organization, []).extend(
+            a.id for a in deja if a is not gardee
+        )
+        if gardee is not None:
+            continue
+
+        produit = lot.product
+        depot = lot.warehouse.name
+        quand = peremption.date_fr(lot.expiry_date)
+        quantite = _expiring_quantity(lot)
+        if perime:
+            titre = f"Périmé : {produit.name} ({depot})"
+            message = (
+                f"Le lot {lot.batch_number} de {produit.name} a expiré le "
+                f"{quand} dans {depot}. Quantité : {quantite}."
+            )
+        else:
+            delai = (
+                "aujourd'hui" if jours == 0
+                else "demain" if jours == 1
+                else f"dans {jours} jours"
+            )
+            titre = f"Péremption proche : {produit.name} ({depot})"
+            message = (
+                f"Le lot {lot.batch_number} de {produit.name} expire le "
+                f"{quand} ({delai}) dans {depot}. Quantité : {quantite}."
+            )
+
         par_organisation.setdefault(lot.organization, []).append(dict(
-            alert_type=Alert.AlertType.EXPIRING_PRODUCT,
-            severity=(
-                Alert.Severity.HIGH if jours <= 7 else Alert.Severity.MEDIUM
-            ),
-            title=f"Produit bientôt périmé: {lot.product.name}",
-            message=(
-                f"Le lot {lot.batch_number} du produit {lot.product.name} "
-                f"expire le {lot.expiry_date}. "
-                f"Quantité: {_expiring_quantity(lot)}"
-            ),
+            alert_type=genre,
+            severity=gravite,
+            title=titre,
+            message=message,
             resource_type='stock_batch',
             resource_id=lot.id,
             data={
                 'batch_id': str(lot.id),
-                'product_name': lot.product.name,
+                'product_id': str(produit.id),
+                'product_name': produit.name,
                 'batch_number': lot.batch_number,
-                'expiry_date': str(lot.expiry_date),
-                'quantity': float(lot.quantity),
+                'expiry_date': date_iso,
+                'quantity': str(lot.quantity),
+                'quantity_display': quantite,
                 # ⚠ UN LOT PORTE SON DÉPÔT : c'est ce qui rend l'alerte
                 # adressable. Sans ce champ, la péremption d'un lot de la
                 # réserve irait aussi au gérant de la boutique d'en face.
                 'warehouse_id': str(lot.warehouse_id),
-                'warehouse_name': lot.warehouse.name,
+                'warehouse_name': depot,
             },
-            action_url='/dashboard/stock/stock-levels',
+            action_url=f'/dashboard/stock/peremptions?lot={lot.id}',
             action_label='Voir le lot',
         ))
 
-    _servir_par_etablissement(par_organisation, "péremption")
+    # Un lot qui n'est plus candidat (vidé, retiré, corrigé hors de la fenêtre,
+    # article désactivé) voit ses alertes résolues.
+    for resource_id, alertes in ouvertes.items():
+        if resource_id in vus:
+            continue
+        for alerte in alertes:
+            a_resoudre.setdefault(alerte.organization, []).append(alerte.id)
+
+    a_resoudre = {org: ids for org, ids in a_resoudre.items() if ids}
+    if not par_organisation and not a_resoudre:
+        return
+    _servir_par_etablissement(par_organisation, "péremption", a_resoudre)
 
 
 @shared_task(soft_time_limit=240, time_limit=300)

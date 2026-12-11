@@ -1,13 +1,17 @@
 """
-Vérifie la cohérence entre ``Stock.quantity`` et la somme des
-``StockBatch.quantity`` correspondants, ainsi que la cohérence entre
-``Stock.quantity`` et la somme des ``StockMovement.quantity`` historiques.
+Vérifie la cohérence des stocks : les deux invariants des lots
+(`apps.inventory.coherence_lots`), et, sur demande, ``Stock.quantity`` contre
+la somme des ``StockMovement.quantity`` historiques.
+
+⚠ Σ lots < stock n'est PAS une divergence : c'est la marchandise SANS DATE.
+Seuls des lots qui DÉPASSENT le stock, ou un registre qui ne retombe pas sur la
+quantité de son lot, en sont une (`reparer_lots`).
 
 Utilisation :
 
     python manage.py check_stock_consistency
     python manage.py check_stock_consistency --organization <uuid>
-    python manage.py check_stock_consistency --fix-batches
+    python manage.py check_stock_consistency --check-movements
 
 Sortie : code retour 0 si aucune divergence, 1 sinon.
 """
@@ -18,7 +22,7 @@ from decimal import Decimal
 from django.core.management.base import BaseCommand
 from django.db.models import Sum
 
-from apps.inventory.models import Stock, StockBatch, StockMovement
+from apps.inventory.models import Stock, StockMovement
 
 
 TOLERANCE = Decimal('0.001')
@@ -85,20 +89,6 @@ class Command(BaseCommand):
                         f"sera réaligné à la prochaine écriture."
                     )
 
-            batches_total = StockBatch.objects.filter(
-                organization=stock.organization,
-                product=stock.product,
-                variant=stock.variant,
-                warehouse=stock.warehouse,
-            ).aggregate(total=Sum('quantity'))['total'] or Decimal('0.000')
-
-            if batches_total > 0 and abs(stock.quantity - batches_total) > TOLERANCE:
-                divergences_batch.append(
-                    f"  Stock {stock.id} ({stock.product.name} @ "
-                    f"{stock.warehouse.name}) : Stock.quantity={stock.quantity} "
-                    f"vs Σ batches={batches_total} (écart={stock.quantity - batches_total})"
-                )
-
             if check_movements:
                 mvt_total = StockMovement.objects.filter(
                     organization=stock.organization,
@@ -113,6 +103,19 @@ class Command(BaseCommand):
                         f"{stock.warehouse.name}) : Stock.quantity={stock.quantity} "
                         f"vs Σ movements={mvt_total} (écart={stock.quantity - mvt_total})"
                     )
+
+        from apps.inventory import coherence_lots
+
+        for d in coherence_lots.lots_au_dela_du_stock(org_id):
+            divergences_batch.append(
+                f"  Article {d['product_id']} @ entrepôt {d['warehouse_id']} : "
+                f"Σ lots={d['lots']} au-delà du stock={d['stock']}"
+            )
+        for lot in coherence_lots.registres_faux(org_id):
+            divergences_batch.append(
+                f"  Lot {lot.batch_number} ({lot.id}) : Σ registre={lot.registre} "
+                f"pour quantity={lot.quantity}"
+            )
 
         has_error = False
 
@@ -152,7 +155,7 @@ class Command(BaseCommand):
         if has_error:
             self.stdout.write(self.style.WARNING(
                 "\nCes divergences peuvent résulter d'ajustements directs, "
-                "de migrations sans recalcul, ou de bugs antérieurs (signal mort "
-                "core/signals.py). Lancer un inventaire physique pour rectifier."
+                "de migrations sans recalcul, ou de bugs antérieurs. Les lots se "
+                "réparent par `reparer_lots` ; le stock, par un inventaire physique."
             ))
             raise SystemExit(1)

@@ -282,5 +282,11 @@ def supprimer(entrepot):
         Register.objects.filter(warehouse_id=entrepot.id, is_active=True),
         is_active=False,
     )
+    # Son assortiment part avec lui : sans cela, ses articles compteraient encore
+    # comme « disponibles quelque part » et échapperaient au filtre des articles
+    # à affecter.
+    from apps.inventory.assortiment import effacer_entrepot
+
+    effacer_entrepot(entrepot.organization_id, entrepot.id)
     entrepot.soft_delete()
     return entrepot

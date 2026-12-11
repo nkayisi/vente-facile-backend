@@ -149,6 +149,19 @@ class Command(BaseCommand):
                                     )
 
                                     quantity_before = stock.quantity
+                                    # Les lots suivent, AVANT `stock.save()` :
+                                    # sans cela la vente corrigée laisserait sa
+                                    # marchandise dans les lots, et l'alerte de
+                                    # péremption désignerait un rayon vide.
+                                    from apps.inventory import lots
+
+                                    lots.sortir(
+                                        organization=sale.organization, product=item.product,
+                                        variant=item.variant, warehouse=sale.warehouse,
+                                        quantite=item.quantity, ordre=lots.VENTE,
+                                        user=sale.sold_by, line_id=item.id,
+                                        notes=f"Vente {sale.reference} (correction automatique)",
+                                    )
                                     # Passe par le service : écrire `quantity`
                                     # directement ferait fondre des contenants
                                     # scellés au profit du vrac.

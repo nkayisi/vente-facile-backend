@@ -17,6 +17,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.inventory.bulk_supply import LIGNES_MAX, build_supply_sheet, create_bulk_supply
+from apps.inventory.assortiment import rendre_disponible
 from apps.inventory.models import Stock, StockMovement
 from apps.organizations.models import OrganizationMembership
 from apps.products.models import Category, Product, Unit
@@ -67,6 +68,13 @@ class _AppMasseSetup(APITestCase):
         self.savon = self._article('Savon', 'SAV-01', self.hygiene)
 
     def _article(self, nom, sku, categorie, facteur=None):
+        # Un article ne s'approvisionne que là où il est DISPONIBLE : chacun
+        # naît dans l'assortiment de l'entrepôt de la feuille.
+        produit = self._article_hors_assortiment(nom, sku, categorie, facteur)
+        rendre_disponible(self.org, [produit.id], [self.warehouse.id], origine='manuel')
+        return produit
+
+    def _article_hors_assortiment(self, nom, sku, categorie, facteur=None):
         return Product.objects.create(
             organization=self.org, name=nom, slug=sku.lower(), sku=sku,
             unit=self.unite, category=categorie,
@@ -140,6 +148,12 @@ class FeuilleDApprovisionnementTests(_AppMasseSetup):
         self.assertEqual(ligne['cost_price'], '500.00')
         self.assertEqual(ligne['package_cost_price'], '5500.00')
 
+    def test_un_article_HORS_ASSORTIMENT_n_entre_pas_dans_la_feuille(self):
+        """Une entrée sur lui serait refusée à l'envoi : la feuille ne le propose pas."""
+        self._article_hors_assortiment('Lait', 'LAI-01', self.hygiene)
+        feuille = build_supply_sheet(self.org, self.warehouse, scope='all')
+        self.assertNotIn('LAI-01', {x['sku'] for x in feuille['lines']})
+
     def test_un_service_n_entre_PAS_dans_la_feuille(self):
         # `track_inventory=False` : un service n'a pas de stock. Même critère que
         # `target_products` et `lignes_proposees`.
@@ -156,15 +170,20 @@ class FeuilleDApprovisionnementTests(_AppMasseSetup):
         # Une seule source du « sous le seuil » : un article qui déclenche une
         # alerte et qui n'apparaîtrait pas ici ferait douter des deux écrans.
         # Le soda est à 8 pour un seuil de 10 ; la bière à 30.
+        #
+        # ⚠ LE SAVON EN FAIT PARTIE : disponible ici et jamais approvisionné, il
+        #   n'a aucune ligne de stock, donc un stock NUL sous son seuil. C'est
+        #   précisément l'article qu'on réapprovisionne, et partir des lignes
+        #   de stock le faisait disparaître (`lignes_proposees`).
         feuille = build_supply_sheet(self.org, self.warehouse, scope='low')
-        self.assertEqual({x['sku'] for x in feuille['lines']}, {'SOD-01'})
+        self.assertEqual({x['sku'] for x in feuille['lines']}, {'SOD-01', 'SAV-01'})
 
     def test_la_RECHERCHE_vaut_aussi_sous_le_seuil(self):
         """Elle était ignorée : la feuille montrait tout ce qui est sous le seuil."""
         cola = self._article('Cola', 'COL-01', self.sodas)
         self._stock(cola, 2)
         tous = build_supply_sheet(self.org, self.warehouse, scope='low')
-        self.assertEqual({x['sku'] for x in tous['lines']}, {'SOD-01', 'COL-01'})
+        self.assertEqual({x['sku'] for x in tous['lines']}, {'SOD-01', 'COL-01', 'SAV-01'})
         par_nom = build_supply_sheet(self.org, self.warehouse, scope='low', search='cola')
         self.assertEqual([x['sku'] for x in par_nom['lines']], ['COL-01'])
         par_code = build_supply_sheet(self.org, self.warehouse, scope='low', search='sod-')

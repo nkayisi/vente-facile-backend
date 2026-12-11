@@ -354,7 +354,57 @@ class Stock(TenantModel):
                 'reserved_quantity': "La quantité réservée ne peut pas être négative."
             })
 
+        self._garder_l_assortiment()
         super().save(*args, **kwargs)
+        self._charge_initiale = (self.quantity, self.reserved_quantity)
+
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        if 'quantity' in field_names and 'reserved_quantity' in field_names:
+            instance._charge_initiale = (instance.quantity, instance.reserved_quantity)
+        return instance
+
+    def _garder_l_assortiment(self):
+        """
+        FILET : une ligne de stock non nulle n'existe que dans un entrepôt où
+        l'article est disponible (`apps/inventory/assortiment.py`).
+
+        Chaque entrée REFUSE en amont un article non disponible, et chaque remise
+        corrective le rétablit d'office. Ce filet rattrape le chemin qui aurait
+        oublié l'un et l'autre (une commande, une reprise, l'admin Django).
+
+        ⚠ IL RÉPARE, IL NE REFUSE PAS : ce `save()` est sur le chemin de tous les
+          écrivains de stock, et lever ici ferait échouer après coup un flux que
+          personne n'a décidé de refuser. L'article est rendu disponible et le
+          geste est tracé (origine `filet`), pour qu'on retrouve le chemin fautif.
+
+        Aucune requête sur le chemin ordinaire : seul le passage de (0, 0) à une
+        valeur non nulle déclenche la vérification, une fois.
+        """
+        zero = Decimal('0')
+        if self.quantity == zero and self.reserved_quantity == zero:
+            return
+        if self._state.adding or self.pk is None:
+            avant = (zero, zero)
+        else:
+            avant = getattr(self, '_charge_initiale', None)
+        if avant is not None and avant != (zero, zero):
+            return
+
+        from apps.inventory.assortiment import est_disponible, rendre_disponible
+        from apps.inventory.models import ProductAvailabilityEvent
+
+        if est_disponible(self.product_id, self.warehouse_id):
+            return
+        logger.warning(
+            "Stock enregistré hors assortiment (article %s, entrepôt %s) : rendu disponible d'office.",
+            self.product_id, self.warehouse_id,
+        )
+        rendre_disponible(
+            self.organization_id, [self.product_id], [self.warehouse_id],
+            origine=ProductAvailabilityEvent.Origine.FILET,
+        )
 
 
 class StockBatch(TenantModel):
@@ -454,6 +504,74 @@ class StockBatch(TenantModel):
         # full_clean (ORM direct, scripts d'import, admin).
         self.clean()
         super().save(*args, **kwargs)
+
+
+class StockBatchEntry(TenantModel):
+    """
+    Une ligne du REGISTRE des lots : toute variation de `StockBatch.quantity`.
+
+    ┌──────────────────────────────────────────────────────────────────────────┐
+    │ LES LOTS NE DISAIENT PLUS LA VÉRITÉ, ET RIEN NE PERMETTAIT DE LE VOIR.   │
+    │                                                                          │
+    │ Seules les entrées de stock et les ventes touchaient aux lots : un       │
+    │ transfert laissait ses lots à la source, une annulation de vente ne les  │
+    │ recréditait pas, un ajustement les ignorait. Un lot périmé gardait sa    │
+    │ quantité pour toujours, et l'alerte désignait une marchandise partie.    │
+    │                                                                          │
+    │ Deux invariants, tenus par `apps.inventory.lots`, seul écrivain :        │
+    │   1. Σ registre d'un lot = sa quantité ;                                 │
+    │   2. Σ lots (article, variante, entrepôt) ≤ Σ `Stock.quantity`.          │
+    │ L'écart du second est le stock SANS DATE connue.                         │
+    └──────────────────────────────────────────────────────────────────────────┘
+
+    `line_id` désigne la LIGNE du document (vente, transfert, réception,
+    retour fournisseur) : c'est par elle qu'une contrepassation retrouve ce
+    que la sortie d'origine a pris. ⚠ Le mouvement ne suffit pas : un
+    transfert peut porter deux fois le même article.
+    """
+
+    class Kind(models.TextChoices):
+        ENTREE = 'entree', 'Entrée'
+        SORTIE = 'sortie', 'Sortie'
+        CONTREPASSATION = 'contrepassation', 'Contrepassation'
+        DATATION = 'datation', 'Date renseignée'
+        CORRECTION = 'correction', 'Correction'
+        REPRISE = 'reprise', 'Reprise'
+
+    batch = models.ForeignKey(
+        StockBatch, on_delete=models.PROTECT, related_name='entries',
+    )
+    stock_movement = models.ForeignKey(
+        'inventory.StockMovement', on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='batch_entries',
+    )
+    line_id = models.UUIDField(null=True, blank=True, db_index=True)
+    reverses = models.ForeignKey(
+        'self', on_delete=models.PROTECT, null=True, blank=True,
+        related_name='reversals',
+    )
+    #: Signée : positive à l'entrée, négative à la sortie.
+    quantity = models.DecimalField(max_digits=15, decimal_places=3)
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    #: Anciennes et nouvelles valeurs d'une correction, tolérance d'un ancien
+    #: terminal, identifiant de l'opération du journal.
+    data = models.JSONField(default=dict, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='+',
+    )
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        db_table = 'stock_batch_entries'
+        ordering = ['created_at', 'id']
+        indexes = [
+            models.Index(fields=['batch', 'created_at']),
+            models.Index(fields=['line_id', 'kind']),
+        ]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} {self.quantity} ({self.batch_id})"
 
 
 class StockMovement(TenantModel, SyncableModel):
@@ -1264,3 +1382,157 @@ class InventoryCount(TenantModel):
             self.quantity_difference = self.quantity_counted - self.quantity_expected
             self.difference_value = self.quantity_difference * self.unit_cost
         super().save(*args, **kwargs)
+
+
+class ProductAvailability(TenantSoftDeleteModel):
+    """
+    Un article est DISPONIBLE dans un entrepôt : il s'y voit, s'y cherche, s'y
+    vend et s'y approvisionne, avec ou sans stock.
+
+    ┌──────────────────────────────────────────────────────────────────────────┐
+    │ UN ARTICLE CRÉÉ ÉTAIT VISIBLE PARTOUT.                                  │
+    │                                                                          │
+    │ Rien ne reliait un article à un entrepôt, sauf une ligne de `Stock`,     │
+    │ même à zéro : un gérant voyait ce qui avait déjà été stocké chez lui, le │
+    │ comptoir voyait tout le catalogue, et un service était vendable partout. │
+    │ L'assortiment d'un entrepôt est désormais une DONNÉE, posée par un geste │
+    │ (`apps/inventory/assortiment.py`), jamais déduite du stock.              │
+    └──────────────────────────────────────────────────────────────────────────┘
+
+    ⚠ UNE LIGNE PAR PAIRE, POUR TOUTE SA VIE. Retirer l'article d'un entrepôt
+      passe la ligne en suppression douce (pierre tombale au tirage) ; le rendre
+      de nouveau disponible la RESTAURE. Son identifiant reste stable pour le
+      terminal, et `updated_at` avance. D'où une contrainte d'unicité
+      INCONDITIONNELLE : on relit par `_base_manager`, jamais par
+      `objects.get_or_create`, qui ne voit pas les lignes retirées et se
+      heurterait à la contrainte.
+
+    ⚠ ON N'ÉCRIT CETTE TABLE QUE PAR `apps.inventory.assortiment`. Un garde-fou
+      l'impose : chaque geste y laisse son événement.
+    """
+
+    product = models.ForeignKey(
+        'products.Product',
+        on_delete=models.CASCADE,
+        related_name='availabilities',
+    )
+    warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.CASCADE,
+        related_name='availabilities',
+    )
+    #: Depuis quand l'article est disponible ici (dernière mise à disposition).
+    since = models.DateTimeField(default=maintenant)
+    #: Qui l'a rendu disponible (vide pour la reprise et les gestes du système).
+    by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='+',
+    )
+
+    objects = TenantSoftDeleteManager()
+
+    class Meta:
+        db_table = 'product_availabilities'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['product', 'warehouse'],
+                name='une_disponibilite_par_article_et_entrepot',
+            ),
+        ]
+        indexes = [
+            # Pagination du tirage, comme `Stock`.
+            models.Index(fields=['organization', 'updated_at', 'id']),
+            # Le `Exists` de chaque liste d'articles : « disponible dans X ».
+            models.Index(
+                fields=['warehouse', 'product'],
+                condition=models.Q(is_deleted=False),
+                name='dispo_vivante_entrepot_idx',
+            ),
+            models.Index(
+                fields=['product'],
+                condition=models.Q(is_deleted=False),
+                name='dispo_vivante_article_idx',
+            ),
+        ]
+
+    def __str__(self):
+        etat = 'retiré' if self.is_deleted else 'disponible'
+        return f"{self.product_id} @ {self.warehouse_id} ({etat})"
+
+
+class ProductAvailabilityEvent(TenantModel):
+    """
+    Le journal des gestes sur l'assortiment : qui a rendu un article disponible
+    dans un entrepôt, ou l'en a retiré, quand, et par quel chemin.
+
+    ⚠ NI `UserActivity` NI `AdminActionLog` : ni l'un ni l'autre n'indexe
+      l'article ou l'entrepôt, et « l'histoire de cet article dans ce dépôt »
+      deviendrait une recherche dans du JSON, noyée parmi les connexions.
+
+    Non tiré par le terminal : il se lit sur la fiche d'un article.
+    """
+
+    class Action(models.TextChoices):
+        AJOUT = 'ajout', 'Rendu disponible'
+        RETRAIT = 'retrait', 'Retiré'
+
+    class Origine(models.TextChoices):
+        CREATION = 'creation', "Création de l'article"
+        IMPORT = 'import', 'Import Excel'
+        MANUEL = 'manuel', 'Geste sur la fiche'
+        GROUPE = 'groupe', 'Action groupée'
+        COPIE = 'copie', "Copie d'un assortiment"
+        CREATION_ENTREPOT = 'creation_entrepot', "Création de l'entrepôt"
+        CORRECTION_RETOUR = 'correction_retour', 'Retour client'
+        CORRECTION_ANNULATION_VENTE = 'correction_annulation_vente', "Annulation d'une vente"
+        CORRECTION_RETOUR_FOURNISSEUR = (
+            'correction_retour_fournisseur', "Annulation d'un retour fournisseur"
+        )
+        CORRECTION_ANNULATION_TRANSFERT = (
+            'correction_annulation_transfert', "Annulation d'un transfert expédié"
+        )
+        REPRISE = 'reprise', 'Reprise au déploiement'
+        #: L'acte d'un terminal qui n'appliquait pas encore la règle : un
+        #: binaire antérieur, ou un terminal avant son premier tirage complet
+        #: de la table (`assortiment.tolerance_du_terminal`).
+        COMPAT_TERMINAL = 'compat_terminal', "Terminal qui n'appliquait pas encore la règle"
+        FILET = 'filet', 'Stock enregistré hors du chemin prévu'
+        REPARATION = 'reparation', 'Réparation'
+
+    product = models.ForeignKey(
+        'products.Product',
+        on_delete=models.CASCADE,
+        related_name='availability_events',
+    )
+    warehouse = models.ForeignKey(
+        Warehouse,
+        on_delete=models.CASCADE,
+        related_name='availability_events',
+    )
+    action = models.CharField(max_length=10, choices=Action.choices)
+    origine = models.CharField(max_length=40, choices=Origine.choices)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='+',
+    )
+    #: Le numéro de la pièce qui a provoqué le geste (vente, retour…), s'il y en a une.
+    reference = models.CharField(max_length=60, blank=True, default='')
+    #: L'acte du journal du terminal qui l'a porté, s'il vient de là.
+    operation_id = models.UUIDField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'product_availability_events'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['organization', 'product', '-created_at']),
+            models.Index(fields=['organization', 'warehouse', '-created_at']),
+        ]
+
+    def __str__(self):
+        return f"{self.action} {self.product_id} @ {self.warehouse_id} ({self.origine})"

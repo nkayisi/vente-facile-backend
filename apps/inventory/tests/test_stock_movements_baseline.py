@@ -16,9 +16,10 @@ from rest_framework.test import APITestCase
 from apps.inventory.models import Stock, StockBatch, StockMovement
 from apps.products.models import Product
 from apps.sales.tests._helpers import make_org_with_users
+from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
 
-class _StockMovementSetup(APITestCase):
+class _StockMovementSetup(ArticlesDisponiblesPartout, APITestCase):
     """Organisation + produit mono-unité suivi en stock."""
 
     def setUp(self):

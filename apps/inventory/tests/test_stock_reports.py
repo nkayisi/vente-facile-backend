@@ -15,6 +15,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.inventory.filters import day_bounds
+from apps.inventory.assortiment import rendre_disponible
 from apps.inventory.models import Stock, StockMovement
 from apps.core.exports import format_quantity
 from apps.inventory.reports import build_stock_levels_report, build_supplies_report
@@ -60,6 +61,11 @@ class _StockReportSetup(APITestCase):
         )
 
     def _stock(self, product, quantity, avg_cost=None, warehouse=None):
+        # Une ligne de stock, même à zéro, n'existe que là où l'article est
+        # DISPONIBLE (l'assortiment) : la liste écarte les autres.
+        rendre_disponible(
+            self.org, [product.id], [(warehouse or self.warehouse).id], origine='manuel',
+        )
         return Stock.objects.create(
             organization=self.org, product=product,
             warehouse=warehouse or self.warehouse,

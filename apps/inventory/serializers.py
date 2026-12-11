@@ -434,23 +434,38 @@ class StockBatchSerializer(serializers.ModelSerializer):
     """Serializer pour les lots de stock."""
     
     product_name = serializers.CharField(source='product.name', read_only=True)
+    product_sku = serializers.CharField(source='product.sku', read_only=True)
+    variant_name = serializers.CharField(source='variant.name', read_only=True, default=None)
     warehouse_name = serializers.CharField(source='warehouse.name', read_only=True)
+    warehouse_is_active = serializers.BooleanField(source='warehouse.is_active', read_only=True)
     location_name = serializers.CharField(source='location.name', read_only=True)
     is_expired = serializers.BooleanField(read_only=True)
     days_until_expiry = serializers.SerializerMethodField()
     quantity_display = serializers.SerializerMethodField()
-    
+    #: `perime`, `bientot`, `ok` ou `sans_date`, à la fenêtre de L'ÉTABLISSEMENT
+    #: (`expiry_warning_days`), que la vue passe dans le contexte.
+    etat = serializers.SerializerMethodField()
+
     class Meta:
         model = StockBatch
         fields = [
-            'id', 'product', 'product_name', 'variant',
-            'warehouse', 'warehouse_name', 'location', 'location_name',
+            'id', 'product', 'product_name', 'product_sku', 'variant', 'variant_name',
+            'warehouse', 'warehouse_name', 'warehouse_is_active',
+            'location', 'location_name',
             'batch_number', 'quantity', 'quantity_display', 'cost_price',
             'manufacturing_date', 'expiry_date',
-            'is_expired', 'days_until_expiry',
+            'is_expired', 'days_until_expiry', 'etat',
             'received_at', 'notes'
         ]
-        read_only_fields = ['id', 'received_at']
+        read_only_fields = fields
+
+    def get_etat(self, obj):
+        from . import peremption
+
+        return peremption.etat(
+            obj.expiry_date,
+            jours=self.context.get('fenetre', peremption.FENETRE_PAR_DEFAUT),
+        )
 
     def get_quantity_display(self, obj):
         """
@@ -730,7 +745,75 @@ class StockMovementCreateSerializer(serializers.ModelSerializer):
                 'quantity': "Une entrée de stock ne peut pas être négative."
             })
 
+        self._valider_lot_choisi(data, movement_type, product)
+        self._valider_peremption(data, movement_type, product)
         return data
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # ⚠ UN LOT ET UN EMPLACEMENT D'UN AUTRE ÉTABLISSEMENT ÉTAIENT ACCEPTÉS :
+        # les deux querysets n'étaient bornés à rien. Inoffensif tant que le lot
+        # envoyé était ignoré ; plus maintenant qu'un retrait vise un lot précis.
+        from apps.core.serializer_helpers import scope_fk_to_org
+
+        scope_fk_to_org(self, 'batch', 'location')
+
+    @staticmethod
+    def _valider_lot_choisi(data, movement_type, product):
+        """Un lot désigné : seulement pour une sortie, du même article et du même entrepôt."""
+        from apps.inventory.stock_movements import SORTIES_A_LOT_CHOISI
+
+        lot = data.get('batch')
+        if lot is None:
+            return
+        if movement_type not in SORTIES_A_LOT_CHOISI:
+            raise serializers.ValidationError({
+                'batch': (
+                    "Un lot ne se désigne que pour sortir de la marchandise : "
+                    "retirer un lot périmé, constater une casse, rendre au fournisseur."
+                )
+            })
+        entrepot = data.get('warehouse')
+        variante = data.get('variant')
+        if (
+            product is None or lot.product_id != product.id
+            or lot.warehouse_id != getattr(entrepot, 'id', None)
+            or lot.variant_id != getattr(variante, 'id', None)
+            or lot.organization_id != getattr(entrepot, 'organization_id', None)
+        ):
+            raise serializers.ValidationError({
+                'batch': "Ce lot n'appartient pas à cet article dans cet entrepôt."
+            })
+        demande = abs(data['quantity'])
+        if demande > lot.quantity:
+            raise serializers.ValidationError({'batch': serializers.ErrorDetail(
+                f"Le lot {lot.batch_number} ne porte que {lot.quantity.normalize():f} : "
+                f"impossible d'en retirer {demande.normalize():f}.",
+                code='lot_insuffisant',
+            )})
+
+    @staticmethod
+    def _valider_peremption(data, movement_type, product):
+        """
+        Une entrée qui crée un lot : date exigée pour un périssable, jamais passée.
+
+        ⚠ LA RÈGLE N'EXISTAIT QU'À L'ÉCRAN, et dans un seul dialogue : l'appro de
+        masse, la réception d'achat et le journal du terminal laissaient entrer
+        un article périssable sans date, donc sans péremption, sans alerte et
+        sans être jamais refusé à la vente. Sur une sortie, une date envoyée est
+        sans objet : elle est retirée plutôt que de laisser croire qu'elle sert.
+        """
+        from apps.inventory.peremption import refus_de_date
+
+        if movement_type not in STOCK_IN_MOVEMENT_TYPES:
+            data.pop('expiry_date', None)
+            return
+        refus = refus_de_date(product, data.get('expiry_date'))
+        if refus:
+            message, code = refus
+            raise serializers.ValidationError({
+                'expiry_date': serializers.ErrorDetail(message, code=code),
+            })
 
     def _apply_costs(
         self, data, *, factor, package_quantity, loose_quantity,
@@ -915,7 +998,9 @@ class StockTransferItemSerializer(serializers.ModelSerializer):
             'package_quantity', 'loose_quantity', 'packaging_factor',
             'requested_display', 'notes'
         ]
-        read_only_fields = ['id', 'packaging_factor']
+        # ⚠ `batch` en LECTURE SEULE : les lots d'une ligne sont ceux que
+        #   l'expédition a pris (`lots.sortir`), jamais une saisie du client.
+        read_only_fields = ['id', 'packaging_factor', 'batch']
         extra_kwargs = {'quantity_requested': {'required': False}}
 
     def get_requested_display(self, obj):
@@ -1054,7 +1139,15 @@ class StockTransferCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({
                 'items': "Au moins un article est requis."
             })
-        
+
+        # ⚠ REFUSÉ À LA CRÉATION si un article n'est pas disponible à la
+        #   DESTINATION : la réception ne rend rien disponible d'office. Le
+        #   refus nomme les articles, pour qu'on les rende disponibles là-bas.
+        if destination is not None:
+            from apps.inventory.assortiment import exiger_disponibles
+
+            exiger_disponibles([i['product'].id for i in items], destination.id)
+
         return data
 
     def create(self, validated_data):
@@ -1124,7 +1217,7 @@ class StockAdjustmentItemSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             'id', 'quantity_difference', 'packaging_factor',
-            'expected_loose_quantity',
+            'expected_loose_quantity', 'batch',
         ]
         extra_kwargs = {'quantity_counted': {'required': False}}
 
@@ -1277,6 +1370,10 @@ class StockAdjustmentCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({
                 'items': "Au moins un article est requis."
             })
+        if data.get('warehouse') is not None:
+            from apps.inventory.assortiment import exiger_disponibles
+
+            exiger_disponibles([i['product'].id for i in items], data['warehouse'].id)
         return data
 
     def create(self, validated_data):

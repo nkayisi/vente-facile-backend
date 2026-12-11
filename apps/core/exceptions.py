@@ -33,6 +33,13 @@ class RefusMetier(ValueError):
     où il rejouait sans fin.
     """
 
+    def champs(self) -> dict:
+        """
+        Ce que le refus ajoute à `{detail, code}`, au web comme au journal : de
+        quoi NOMMER ce qui est refusé sans relire la phrase. Rien par défaut.
+        """
+        return {}
+
 
 class RefusAvecCorps(APIException):
     """
@@ -206,6 +213,28 @@ class StockInsuffisant(RefusMetier):
     code = 'stock_insuffisant'
 
 
+class LotPerime(StockInsuffisant):
+    """
+    La quantité demandée n'existe qu'en comptant des lots PÉRIMÉS.
+
+    Une marchandise périmée ne se vend pas (décision du 2026-12-09) : elle est
+    dans le rayon, elle compte dans le stock physique, mais pas dans ce qu'on
+    peut encaisser. Le message nomme l'article, la quantité périmée et la date
+    du lot le plus ancien : le caissier doit savoir quoi retirer du rayon.
+
+    Sous-classe de `StockInsuffisant` : tout chemin qui rattrape un manque de
+    stock rattrape aussi celui-ci, avec son propre code.
+    """
+
+    code = 'lot_perime'
+
+
+class LotInsuffisant(RefusMetier):
+    """Un lot CHOISI ne porte pas la quantité demandée (retrait, retour)."""
+
+    code = 'lot_insuffisant'
+
+
 # ┌──────────────────────────────────────────────────────────────────────────────┐
 # │ UN CODE DE CHAMP NE QUITTE PAS LE SERVEUR, SAUF CEUX-LÀ.                    │
 # │                                                                              │
@@ -222,6 +251,15 @@ CODES_REMARQUABLES = (
     'stock_insuffisant',
     # « Ma journée » d'un caissier ne se filtre pas (`reports/ma_journee.py`).
     'journee_personnelle',
+    # L'assortiment (`apps/inventory/assortiment.py`) : un article qui n'est
+    # pas disponible dans l'entrepôt, ou qui n'existe qu'ailleurs.
+    'article_indisponible',
+    'article_ailleurs',
+    # Les dates de péremption (`apps/inventory/lots.py`, `peremption.py`).
+    'lot_perime',
+    'lot_insuffisant',
+    'date_peremption_requise',
+    'date_peremption_passee',
 )
 
 

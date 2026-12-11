@@ -372,6 +372,9 @@ class ProductListSerializer(serializers.ModelSerializer):
     stock_packages = serializers.SerializerMethodField()
     stock_loose = serializers.SerializerMethodField()
     stock_display = serializers.SerializerMethodField()
+    #: Quantité des lots périmés dans l'entrepôt de `?warehouse=`, ou `null`
+    #: sans entrepôt désigné (jamais `0` : on n'en sait rien).
+    stock_expired = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -384,12 +387,16 @@ class ProductListSerializer(serializers.ModelSerializer):
             'units_per_package', 'allow_auto_unpacking', 'wholesale_price', 'package_cost_price',
             'selling_price', 'cost_price',
             'is_taxable', 'tax_rate',
-            'is_active', 'is_featured', 'track_inventory',
+            'is_active', 'is_featured', 'track_inventory', 'has_expiry_date',
             'reorder_point',
             'stock_quantity', 'stock_location', 'warehouse_name',
-            'stock_packages', 'stock_loose', 'stock_display',
+            'stock_packages', 'stock_loose', 'stock_display', 'stock_expired',
         ]
         read_only_fields = ['id']
+
+    def get_stock_expired(self, obj):
+        valeur = getattr(obj, 'stock_expired', None)
+        return None if valeur is None else f"{valeur:.3f}"
 
     def _warehouse_id_from_request(self):
         request = self.context.get('request')
@@ -630,13 +637,35 @@ class ProductCreateSerializer(serializers.ModelSerializer):
     """
     
     slug = serializers.SlugField(required=False, allow_blank=True)
-    
+
+    #: Les entrepôts où l'article naît DISPONIBLE (`apps/inventory/assortiment.py`).
+    #: Au moins un, chacun actif et où l'auteur peut agir : un article qu'on ne
+    #: rendrait disponible nulle part n'apparaîtrait sur aucun écran.
+    #: ⚠ Écriture seule, et à la CRÉATION seulement : la modification d'un
+    #:   article ne touche pas son assortiment, qui passe par ses propres gestes.
+    warehouses = serializers.ListField(
+        child=serializers.UUIDField(), write_only=True, allow_empty=False,
+        error_messages={'empty': "Choisissez au moins un entrepôt."},
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # ⚠ Seul le journal d'un terminal ANTÉRIEUR à l'assortiment pose ce
+        #   drapeau, et seulement quand l'auteur n'a aucun entrepôt actif où
+        #   agir (`sync.handlers.product_create`) : l'article naît alors
+        #   disponible nulle part, comme un service après la reprise. Le
+        #   back-office et un terminal à jour n'y passent jamais.
+        champ = self.fields.get('warehouses')
+        if champ is not None and self.context.get('assortiment_facultatif'):
+            champ.required = False
+            champ.allow_empty = True
+
     class Meta:
         model = Product
         fields = [
             # `id` est indispensable dans la réponse : l'appelant redirige vers
             # la fiche du produit qu'il vient de créer.
-            'id',
+            'id', 'warehouses',
             'name', 'slug', 'sku', 'barcode',
             'short_description',
             'category', 'brand', 'unit',
@@ -708,7 +737,25 @@ class ProductCreateSerializer(serializers.ModelSerializer):
     def validate(self, data):
         """Validations globales."""
         self._validate_packaging(data)
+        if self.instance is None and 'warehouses' in data:
+            data['warehouses'] = self._valider_entrepots(data['warehouses'])
         return data
+
+    def _valider_entrepots(self, entrepots):
+        """
+        Chaque entrepôt : de l'organisation, actif, et où l'auteur peut AGIR.
+
+        Ici et non dans `validate_warehouses` : le refus d'un entrepôt est déjà un
+        dictionnaire `{warehouses: …}`, que DRF imbriquerait sous une seconde clé
+        s'il partait d'une validation de champ.
+        """
+        from apps.core.warehouse_scope import exiger_entrepot_actionnable, get_membership_for_request
+
+        uniques = list(dict.fromkeys(entrepots))
+        membership = get_membership_for_request(self.context['request'])
+        for wid in uniques:
+            exiger_entrepot_actionnable(membership, wid, champ='warehouses')
+        return uniques
 
     def _resolve(self, data, field):
         """Valeur soumise, ou valeur existante en mise à jour partielle."""
@@ -822,6 +869,10 @@ class ProductCreateSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         """Génère automatiquement un slug unique si non fourni."""
         from django.utils.text import slugify
+
+        # L'assortiment initial s'écrit par `services.create_product`, pas par
+        # le modèle : il ne doit pas atteindre `Product(**validated_data)`.
+        validated_data.pop('warehouses', None)
         
         slug = validated_data.get('slug')
         if not slug:
@@ -841,10 +892,18 @@ class ProductCreateSerializer(serializers.ModelSerializer):
 
 
 class ProductUpdateSerializer(ProductCreateSerializer):
-    """Serializer pour la mise à jour de produit."""
-    
+    """
+    Serializer pour la mise à jour de produit.
+
+    ⚠ Sans `warehouses` : modifier un article ne change pas son assortiment,
+      qui passe par « rendre disponible » et « retirer » (journalisés, et un
+      retrait vérifie ce qui le bloque).
+    """
+
+    warehouses = None
+
     class Meta(ProductCreateSerializer.Meta):
-        pass
+        fields = [f for f in ProductCreateSerializer.Meta.fields if f != 'warehouses']
 
 
 class ProductBulkUpdateSerializer(serializers.Serializer):
