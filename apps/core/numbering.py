@@ -17,7 +17,14 @@ PREFIX_DEBT_PAYMENT = 'RGL'
 PREFIX_ADVANCE = 'AVC'
 PREFIX_ADJUSTMENT = 'AJU'
 PREFIX_SALE_RETURN = 'RET'
+#: ⚠ `PREFIX_CASH_SESSION` N'A AUCUN APPELANT, et n'en a jamais eu : le Z se
+#: numérotait sur le terminal, par sa propre série d'appareil. Il part avec les
+#: tables de caisse, quand le parc sera passé.
 PREFIX_CASH_SESSION = 'CZ'
+#: Le comptage de caisse, qui remplace le Z. Son préfixe est le SIEN et non
+#: `CZ` : un comptage n'est pas une clôture, et deux pièces qui porteraient le
+#: même préfixe se liraient l'une pour l'autre dans une liasse.
+PREFIX_CASH_COUNT = 'CPT'
 PREFIX_EXPENSE = 'DEP'
 #: Réquisition de produits (T12). Elle s'imprime : le magasinier l'emporte au
 #: marché, et son numéro est ce qui permet d'y revenir.

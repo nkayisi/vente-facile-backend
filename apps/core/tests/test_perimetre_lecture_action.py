@@ -292,10 +292,15 @@ class SessionDeCaisseTests(_Perimetre):
             format='json', **self._h(),
         )
 
-    def test_un_gerant_ne_vend_pas_dans_la_session_d_un_caissier(self):
+    def test_la_vente_d_un_gerant_n_entre_pas_dans_le_tiroir_d_un_caissier(self):
         """
-        ⚠ Le gérant le pouvait : ses ventes entraient dans un tiroir qu'il ne
-        comptait pas, et le Z du caissier annonçait un excédent.
+        RETOURNÉ : le refus `session_d_un_autre` part, la garantie reste.
+
+        ⚠ Le gérant pouvait vendre DANS la session d'un caissier : ses ventes
+          entraient dans un tiroir qu'il ne comptait pas, et le Z du caissier
+          annonçait un excédent. Le serveur le refusait ; vendre ne demande
+          plus rien, donc le refus part - mais la vente ne se rattache PAS à
+          la session d'un autre, sans quoi le Z redeviendrait faux.
         """
         RegisterSession.objects.create(
             organization=self.org, register=self.register, opened_by=self.cashier_a,
@@ -303,10 +308,10 @@ class SessionDeCaisseTests(_Perimetre):
         )
         self.client.force_authenticate(user=self.manager)
         reponse = self._vendre(self.register)
-        self.assertEqual(reponse.status_code, status.HTTP_400_BAD_REQUEST, reponse.data)
-        # ⚠ Le code au PREMIER niveau : DRF jette le code d'une erreur de champ
-        #   au rendu JSON, et le client n'aurait rien sur quoi réagir.
-        self.assertEqual(reponse.json()['code'], 'session_d_un_autre')
+        self.assertEqual(reponse.status_code, status.HTTP_201_CREATED, reponse.data)
+        from apps.sales.models import Sale
+        vente = Sale.objects.get(id=reponse.data['id'])
+        self.assertIsNone(vente.session_id)
 
     def test_l_ouvreur_vend_dans_sa_session(self):
         RegisterSession.objects.create(
@@ -583,6 +588,11 @@ class RevisionsDuTirageTests(_Perimetre):
             # La fenêtre de péremption (settings/0017) : même raison, et le
             # terminal en a besoin pour juger « bientôt » hors ligne (2026-12-09).
             'organization_settings',
+            # L'en-tête de ticket du dépôt (inventory/0026 et 0027) : la reprise
+            # ne touche pas `updated_at` - c'est écrit dans son encadré - donc
+            # un dépôt non modifié depuis resterait derrière le curseur, et le
+            # terminal imprimerait sans en-tête (2026-12-16, lot C5).
+            'warehouses',
         })
 
     def test_la_case_change_le_jeton(self):

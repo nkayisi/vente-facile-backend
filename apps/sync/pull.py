@@ -805,7 +805,14 @@ PULL_TABLES = (
     PullTable('units', 'products.Unit', soft_delete=True),
     PullTable('categories', 'products.Category', soft_delete=True),
     PullTable('brands', 'products.Brand', soft_delete=True),
-    PullTable('warehouses', 'inventory.Warehouse', soft_delete=True, warehouse_path=''),
+    # `revision=1` (2026-12-16, lot C5) : les deux colonnes d'en-tête de ticket
+    # sont nées en `inventory/0026` et remplies par `0027`, qui NE TOUCHE PAS
+    # `updated_at` - et c'est écrit dans son encadré. Sans révision, un dépôt que
+    # le marchand n'a pas modifié depuis resterait derrière le curseur de chaque
+    # terminal, qui imprimerait ses tickets sans en-tête. Une ligne par dépôt :
+    # le re-tirage ne coûte rien.
+    PullTable('warehouses', 'inventory.Warehouse', soft_delete=True, warehouse_path='',
+              revision=1),
     PullTable('stock_locations', 'inventory.StockLocation', warehouse_path='warehouse_id'),
     PullTable('payment_methods', 'sales.PaymentMethod'),
 
@@ -923,8 +930,14 @@ PULL_TABLES = (
     # d'auteur suivait le RÔLE, elle suit désormais la permission et la case.
     PullTable('expenses', 'cashbook.Expense',
               warehouse_path='warehouse_id', author_field='created_by', revision=1),
+    # Révision 2 (2026-12-16, lot C5) : la colonne `warehouse` née en C1 décide
+    # désormais du filtre par dépôt du terminal, et la révision 1 est
+    # antérieure à son remplissage. Sans ce second re-tirage, un gérant perdrait
+    # de son livre de caisse LOCAL tout mouvement qui ne tenait son dépôt que
+    # de sa session - le serveur, lui, les garde (l'union de C1). Un écart
+    # silencieux entre deux surfaces, sur de l'argent, vaut un re-tirage.
     PullTable('cash_movements', 'cashbook.CashMovement', scope='cash_movement',
-              revision=1),
+              revision=2),
 )
 
 PULL_TABLES_BY_NAME = {table.name: table for table in PULL_TABLES}

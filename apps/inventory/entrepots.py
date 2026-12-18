@@ -119,7 +119,6 @@ def _bloquants_de_fermeture(entrepot):
     Rend une liste de `(code, message)`, vide si rien ne bloque.
     """
     from apps.inventory.models import InventorySession, StockTransfer
-    from apps.sales.models import RegisterSession
 
     bloquants = []
 
@@ -129,21 +128,13 @@ def _bloquants_de_fermeture(entrepot):
             f"« {entrepot.name} » est l'entrepôt principal : désignez-en un autre d'abord.",
         ))
 
-    sessions = list(
-        RegisterSession.objects.filter(
-            register__warehouse_id=entrepot.id, status=RegisterSession.Status.OPEN,
-        ).select_related('register', 'opened_by')
-    )
-    if sessions:
-        detail = ', '.join(
-            f"{s.register.name} ({getattr(s.opened_by, 'full_name', '') or 'ouverte'})"
-            for s in sessions[:5]
-        )
-        bloquants.append((
-            'session_ouverte',
-            f"{len(sessions)} {_accorder(len(sessions), 'caisse est ouverte', 'caisses sont ouvertes')} "
-            f"dans cet entrepôt : {detail}. Clôturez-les d'abord.",
-        ))
+    # ⚠ UNE CAISSE OUVERTE NE BLOQUE PLUS RIEN, PARCE QU'IL N'Y A PLUS DE
+    #   CAISSE À OUVRIR. Le blocage `session_ouverte` demandait de clôturer
+    #   avant de fermer un dépôt ; vendre ne demande plus d'ouvrir quoi que ce
+    #   soit, et ce qu'il protégeait - des ventes rattachées à un tiroir qu'on
+    #   ferme - est désormais protégé par l'entrepôt lui-même, que chaque
+    #   vente porte. Ce qui reste bloquant, ce sont les documents en cours :
+    #   transferts en route et inventaires ouverts, ci-dessous.
 
     transferts = list(
         StockTransfer.objects.filter(organization_id=entrepot.organization_id)

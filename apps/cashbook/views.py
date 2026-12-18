@@ -18,6 +18,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from apps.core.api_mixins import (
     TenantViewSetMixin,
     AuditMixin,
+    ExportableListMixin,
     ExportResponseMixin,
     WarehouseAssertCreateMixin,
     WarehouseScopedQuerysetMixin,
@@ -39,7 +40,15 @@ from apps.core.warehouse_scope import (
 from apps.core.api_permissions import IsTenantMember, HasPermission
 
 from .filters import CashMovementFilter, ExpenseFilter
-from .models import IncomeCategory, ExpenseCategory, Expense, CashMovement
+from .comptage_documents import (
+    BASENAME_FICHE,
+    BASENAME_JOURNAL,
+    build_cash_count_journal,
+    build_cash_count_sheet,
+)
+from .models import (
+    CashCount, CashMovement, Expense, ExpenseCategory, IncomeCategory,
+)
 from .serializers import (
     IncomeCategoryListSerializer, IncomeCategoryCreateSerializer,
     IncomeCategoryDetailSerializer,
@@ -49,6 +58,7 @@ from .serializers import (
     ExpenseDetailSerializer, ExpenseUpdateSerializer,
     CashMovementListSerializer, CashMovementCreateSerializer,
     CashMovementDetailSerializer, CashMovementReportSerializer,
+    CashCountSerializer, CashCountCreateSerializer, InscrireEcartSerializer,
 )
 from .soldes import (
     dans_les_jours,
@@ -1211,3 +1221,227 @@ class RapportDeCaisse:
     totaux: dict
     devises: list
     by_currency: list
+
+
+class CashCountViewSet(ExportableListMixin, TenantViewSetMixin, viewsets.ModelViewSet):
+    """
+    Les comptages de caisse : constater ce qu'il y a dans le tiroir.
+
+    ┌──────────────────────────────────────────────────────────────────────────┐
+    │ UN COMPTAGE EST UNE TRACE : IL NE SE MODIFIE NI NE SE SUPPRIME.          │
+    │                                                                          │
+    │ `http_method_names` ferme `put`, `patch` et `delete`. Un tiroir faux      │
+    │ qu'on peut corriger après coup ne prouve plus rien, et c'est précisément │
+    │ ce qu'un comptage existe pour prouver. Ce qui se corrige, c'est la       │
+    │ CAISSE, par l'inscription de l'écart - un second geste, motivé.          │
+    └──────────────────────────────────────────────────────────────────────────┘
+
+    ⚠ DRF VÉRIFIE LES PERMISSIONS AVANT LA MÉTHODE : sans fermeture explicite,
+      un `DELETE` rendrait 403 (« vous n'avez pas le droit ») au lieu de 405
+      (« cette écriture n'existe pas »). La seconde réponse est la vraie.
+    """
+
+    queryset = CashCount.objects.all()
+    permission_classes = [IsAuthenticated, IsTenantMember, HasPermission]
+    filter_backends = [filters.OrderingFilter]
+    ordering_fields = ['counted_at']
+    ordering = ['-counted_at']
+    select_related_fields = ['counted_by']
+    prefetch_related_fields = ['warehouses', 'currencies']
+
+    action_permissions = {
+        'list': 'cashbook.view',
+        'retrieve': 'cashbook.view',
+        'create': 'cashbook.count',
+        # L'aperçu AVANT la saisie : sans lui, le compteur taperait à l'aveugle.
+        # Même droit que le comptage : il porte les mêmes chiffres.
+        'attendu': 'cashbook.count',
+        'inscrire_ecart': 'cashbook.count',
+        # Les deux documents sont des LECTURES : le journal des comptages et la
+        # fiche d'un comptage ne montrent rien de plus que la liste et le
+        # détail, et c'est un gérant qui les classe, pas forcément celui qui a
+        # compté. Même droit qu'eux, donc.
+        'export': 'cashbook.view',
+        'export_fiche': 'cashbook.view',
+        # ┌──────────────────────────────────────────────────────────────────┐
+        # │ `'*'` SUR LES TROIS ÉCRITURES FERMÉES, ET C'EST LE MESSAGE.      │
+        # │                                                                  │
+        # │ DRF vérifie les permissions AVANT de chercher son gestionnaire : │
+        # │ non listées, elles tombent sur « action non listée = accès       │
+        # │ refusé » et rendent 403, c'est-à-dire « il vous manque un droit »│
+        # │ là où la vérité est « cette écriture n'existe pas ». Ouvertes    │
+        # │ ici, c'est `http_method_names` qui répond, et il répond 405.     │
+        # │ Aucune écriture n'est possible pour autant : le gestionnaire a   │
+        # │ été retiré, il n'y a rien à appeler. Précédent : `StockViewSet`  │
+        # │ `.create` (lot 4 du chantier de parité).                         │
+        # └──────────────────────────────────────────────────────────────────┘
+        'update': '*',
+        'partial_update': '*',
+        'destroy': '*',
+    }
+
+    http_method_names = ['get', 'post', 'head', 'options']
+    export_basename = BASENAME_JOURNAL
+
+    def get_serializer_class(self):
+        if self.action == 'create':
+            return CashCountCreateSerializer
+        if self.action == 'inscrire_ecart':
+            return InscrireEcartSerializer
+        return CashCountSerializer
+
+    def get_queryset(self):
+        """
+        Ce qu'un membre lit : les SIENS, plus ceux faits dans ses dépôts.
+
+        ⚠ UNE LECTURE S'UNIT, et c'est ce qui garantit de ne rien perdre : un
+          comptage appartient à son auteur ET à son dépôt. Un gérant doit voir
+          ce que ses caissiers ont compté chez lui ; un caissier doit retrouver
+          le sien même après un changement d'affectation.
+
+        ⚠ UN COMPTAGE SANS DÉPÔT NE SE VOIT QUE DE SON AUTEUR (et du
+          propriétaire, qui n'est borné par rien) : c'est une opération
+          d'établissement, la règle du livre de caisse.
+
+        ⚠ `.distinct()` EST OBLIGATOIRE : `warehouses__in` traverse un M2M, et
+          un comptage portant deux dépôts du périmètre sortirait en double -
+          ce dont la pagination dépend.
+        """
+        from apps.core.warehouse_scope import (
+            LECTURE, TOUT, entrepots_du_perimetre, etendue_de_la_requete,
+        )
+
+        queryset = super().get_queryset()
+        membership = get_membership_for_request(self.request)
+        depots = entrepots_du_perimetre(
+            membership, LECTURE,
+            # Une LISTE part du défaut, une FICHE se cherche dans tout ce qui
+            # est lisible : sans quoi un comptage qu'on a le droit de relire
+            # répondrait « introuvable » dès qu'un filtre d'écran a resserré la
+            # liste. ⚠ Une lecture sans étendue LÈVE (`_verifier_etendue`).
+            etendue=(
+                TOUT if getattr(self, 'detail', False)
+                else etendue_de_la_requete(self.request)
+            ),
+        )
+        if depots is None:
+            return queryset
+        return queryset.filter(
+            Q(counted_by=self.request.user) | Q(warehouses__id__in=depots)
+        ).distinct()
+
+    def _entrepots_du_comptage(self, membership, demandes):
+        """Les dépôts du comptage, par le MÊME corps que le journal."""
+        from .comptage import entrepots_du_comptage
+
+        return entrepots_du_comptage(membership, demandes)
+
+    @action(detail=False, methods=['get'])
+    def attendu(self, request):
+        """
+        L'aperçu avant la saisie : ce que le livre annonce, par devise.
+
+        `?warehouse=<id>` borne à un dépôt ; sans lui, tous ceux du compteur.
+        """
+        from . import comptage as regles
+
+        membership = get_membership_for_request(request)
+        demande = request.query_params.get('warehouse')
+        depots = self._entrepots_du_comptage(
+            membership, [demande] if demande else None
+        )
+        lignes = regles.attendu(self.get_organization(), request.user, depots)
+        return Response({
+            'warehouses': [str(d) for d in depots],
+            'currencies': [
+                {
+                    'currency': code,
+                    'cash_in': str(v['cash_in']),
+                    'cash_out': str(v['cash_out']),
+                    'expected': str(v['expected']),
+                }
+                for code, v in sorted(lignes.items())
+            ],
+        })
+
+    def create(self, request, *args, **kwargs):
+        """Enregistre un comptage, par le service que le journal appelle aussi."""
+        from . import comptage as regles
+        from .services import TransitionRefusee
+
+        entree = self.get_serializer(data=request.data)
+        entree.is_valid(raise_exception=True)
+        membership = get_membership_for_request(request)
+        depots = self._entrepots_du_comptage(
+            membership, entree.validated_data.get('warehouses')
+        )
+        try:
+            comptage = regles.enregistrer_comptage(
+                self.get_organization(),
+                auteur=request.user,
+                entrepots=depots,
+                comptes=entree.validated_data['counts'],
+                notes=entree.validated_data.get('notes', ''),
+            )
+        except regles.NoteRequise as exc:
+            # ⚠ `{'notes': …}` ET NON `{'detail': …}` : c'est le contrat du Z,
+            #   sur lequel le back-office branche son message SOUS le champ.
+            #   Les confondre ferait disparaître l'erreur là où personne ne la
+            #   lit. C'est pourquoi `NoteRequise` est une exception distincte.
+            return Response({'notes': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except TransitionRefusee as exc:
+            return Response(
+                {'detail': str(exc), 'code': exc.code},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(
+            CashCountSerializer(comptage).data, status=status.HTTP_201_CREATED
+        )
+
+    def build_export_spec(self, request, queryset):
+        """Le journal des comptages : le périmètre FILTRÉ, jamais la page."""
+        return build_cash_count_journal(
+            queryset.prefetch_related('warehouses', 'currencies'),
+            self.get_organization(),
+        )
+
+    @action(detail=True, methods=['get'], url_path='export')
+    def export_fiche(self, request, pk=None):
+        """
+        La fiche d'UN comptage, en PDF, classeur ou CSV.
+
+        ⚠ LE NOM DE L'ACTION DIFFÈRE DE CELUI DE LA LISTE, et il le faut : les
+          deux routes ne se heurtent pas (`/cash-counts/export/` et
+          `/cash-counts/{id}/export/`), mais deux méthodes du même nom sur la
+          même classe se remplaceraient, et le journal disparaîtrait sans un
+          mot.
+        """
+        comptage = self.get_object()
+        fmt = self.get_export_format(request)
+        spec = build_cash_count_sheet(
+            comptage,
+            list(comptage.currencies.all()),
+            self.get_organization(),
+        )
+        return self.render_export(spec, f"{BASENAME_FICHE}_{comptage.reference}", fmt)
+
+    @action(detail=True, methods=['post'], url_path='inscrire-ecart')
+    def inscrire_ecart(self, request, pk=None):
+        """Aligne la caisse sur ce comptage : un ajustement par devise en écart."""
+        from . import comptage as regles
+        from .services import TransitionRefusee
+
+        comptage = self.get_object()
+        entree = self.get_serializer(data=request.data)
+        entree.is_valid(raise_exception=True)
+        try:
+            regles.inscrire_ecart(
+                comptage, auteur=request.user, motif=entree.validated_data['reason']
+            )
+        except TransitionRefusee as exc:
+            return Response(
+                {'detail': str(exc), 'code': exc.code},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        comptage.refresh_from_db()
+        return Response(CashCountSerializer(comptage).data)

@@ -446,13 +446,12 @@ class SaleViewSet(
         """Créer une vente et retourner le détail complet (avec reference, id, etc.)."""
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        # Le serializer expose ``warehouse`` ; on revalide le périmètre ici
-        # pour bloquer toute tentative de soumettre un entrepôt non autorisé.
-        # ⚠ L'ENTREPÔT N'EST PLUS CONTRÔLÉ ICI. Il l'était AVANT que le
-        # sérialiseur l'ait déduit de la caisse, si bien qu'une vente de
-        # comptoir sans entrepôt explicite était refusée (« Un entrepôt est
-        # requis ») à un non-propriétaire. `SaleCreateSerializer.validate`
-        # le déduit puis le contrôle, pour la vue comme pour le journal.
+        # ⚠ L'ENTREPÔT N'EST PAS CONTRÔLÉ ICI. Il l'était AVANT que le
+        # sérialiseur l'ait résolu, si bien qu'une vente de comptoir sans
+        # entrepôt explicite était refusée (« Un entrepôt est requis ») à un
+        # non-propriétaire. `SaleCreateSerializer.validate` le résout - du
+        # corps, sinon de l'unique dépôt du vendeur - puis le contrôle, pour
+        # la vue comme pour le journal du terminal.
         sale = serializer.save()
         sale.refresh_from_db()
         detail_serializer = SaleDetailSerializer(sale)

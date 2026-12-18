@@ -9,6 +9,7 @@ from decimal import Decimal
 from django.db import models
 from django.conf import settings
 from django.core.validators import MinValueValidator
+from apps.core.clock import maintenant
 from apps.core.models import TenantModel
 
 from . import natures
@@ -417,6 +418,29 @@ class CashMovement(TenantModel):
         related_name='cash_movements'
     )
 
+    # ┌──────────────────────────────────────────────────────────────────────┐
+    # │ L'ENTREPÔT EST UNE DONNÉE, PLUS UNE DÉRIVATION.                      │
+    # │                                                                      │
+    # │ Il se lisait par trois jointures - la vente, la dépense, la session  │
+    # │ et son comptoir - et c'est par la SESSION qu'un apport ou un retrait │
+    # │ saisi au comptoir trouvait son dépôt. La caisse disparaissant, ce    │
+    # │ chemin-là disparaît avec elle : sans colonne, le livre de caisse     │
+    # │ cesserait d'être cloisonné, ce que le retrait des caisses ne doit    │
+    # │ en aucun cas coûter.                                                 │
+    # │                                                                      │
+    # │ Il reste NULLABLE : un apport sans tiroir est une opération          │
+    # │ d'établissement, au même titre qu'un loyer, et il appartient au      │
+    # │ propriétaire. `apps/cashbook/entrepot.py` porte la règle.            │
+    # └──────────────────────────────────────────────────────────────────────┘
+    warehouse = models.ForeignKey(
+        'inventory.Warehouse',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='cash_movements',
+        help_text="Le dépôt auquel ce mouvement appartient."
+    )
+
     # Solde de caisse après ce mouvement
     balance_after = models.DecimalField(
         max_digits=15,
@@ -459,6 +483,8 @@ class CashMovement(TenantModel):
             models.Index(fields=['organization', 'movement_date']),
             models.Index(fields=['reference']),
             models.Index(fields=['organization', 'is_cancelled']),
+            # Le périmètre du livre de caisse se lit désormais par ici.
+            models.Index(fields=['organization', 'warehouse']),
         ]
         constraints = [
             models.UniqueConstraint(
@@ -505,3 +531,138 @@ class CashMovement(TenantModel):
     def signed_amount(self):
         """Montant signé : positif pour entrée, négatif pour sortie."""
         return self.amount if self.direction == 'in' else -self.amount
+
+
+class CashCount(TenantModel):
+    """
+    Un comptage de caisse : ce qu'une personne a trouvé dans son tiroir.
+
+    ┌──────────────────────────────────────────────────────────────────────────┐
+    │ IL REMPLACE LE Z, ET IL NE FERME RIEN.                                   │
+    │                                                                          │
+    │ Une clôture arrêtait une session : on ne pouvait compter qu'en cessant   │
+    │ de vendre, et seulement si l'on avait ouvert une caisse le matin. Un     │
+    │ comptage est un geste autonome et daté, qu'on fait quand on veut et      │
+    │ autant de fois qu'on veut. Il n'ouvre ni ne ferme rien, et rien ne       │
+    │ dépend de lui.                                                           │
+    └──────────────────────────────────────────────────────────────────────────┘
+
+    ⚠ IL N'ÉCRIT RIEN EN CAISSE DE LUI-MÊME. Constater un écart et l'inscrire
+      sont deux gestes : le second est confirmé et porte un motif. Aligner la
+      trésorerie sur un comptage fait à la légère réécrirait le bilan sans que
+      le marchand puisse s'y opposer. Voir ``inscrire_ecart``.
+
+    ⚠ IL NE SE SUPPRIME PAS, et sa vue ferme la méthode : un comptage est une
+      TRACE. Un tiroir faux que l'on peut effacer ne prouve plus rien.
+    """
+
+    reference = models.CharField(max_length=50, db_index=True)
+
+    #: L'instant du comptage, à l'heure du MARCHAND.
+    #:
+    #: ⚠ `default=maintenant` et non `auto_now_add` : un comptage saisi hors
+    #:   ligne porte l'heure du tiroir, pas celle de sa poussée. Un caissier
+    #:   compte à la fermeture, souvent avant que le réseau ne revienne.
+    counted_at = models.DateTimeField(default=maintenant, editable=False)
+
+    counted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='cash_counts',
+    )
+
+    #: Les dépôts sur lesquels porte ce comptage.
+    #:
+    #: ┌──────────────────────────────────────────────────────────────────────┐
+    #: │ UN M2M, ET SURTOUT PAS UN `warehouse` NULLABLE QUI VOUDRAIT DIRE     │
+    #: │ « TOUS ».                                                            │
+    #: │                                                                      │
+    #: │ Un comptage est une trace : il doit FIGER le périmètre sur lequel il │
+    #: │ a été fait. « Tous mes entrepôts » relu dans six mois donnerait un   │
+    #: │ autre ensemble le jour où l'affectation du compteur a changé, et     │
+    #: │ l'écart imprimé ne correspondrait plus à rien. Le M2M nomme les      │
+    #: │ dépôts comptés, pour toujours.                                       │
+    #: └──────────────────────────────────────────────────────────────────────┘
+    #:
+    #: ⚠ VIDE EST UN ÉTAT LÉGITIME : un comptage d'un membre sans affectation
+    #:   porte sur ses mouvements d'établissement. Le lire comme « tous » y
+    #:   ferait compter l'argent de tout le monde.
+    warehouses = models.ManyToManyField(
+        'inventory.Warehouse',
+        blank=True,
+        related_name='cash_counts',
+    )
+
+    #: Obligatoire dès qu'une devise présente un écart (``NoteRequise``).
+    notes = models.TextField(blank=True)
+
+    #: Vrai une fois l'écart inscrit en caisse. Rend ``inscrire_ecart``
+    #: idempotent : un renvoi de l'acte ne sort pas l'argent deux fois.
+    adjusted = models.BooleanField(default=False)
+
+    class Meta:
+        db_table = 'cash_counts'
+        ordering = ['-counted_at']
+        indexes = [
+            models.Index(fields=['organization', '-counted_at']),
+            models.Index(fields=['organization', 'counted_by']),
+        ]
+
+    def __str__(self):
+        return self.reference
+
+
+class CashCountCurrency(TenantModel):
+    """
+    Une devise d'un comptage : l'attendu, le compté, l'écart.
+
+    Le moule de ``RegisterSessionCurrencyBalance``, moins le fonds d'ouverture
+    qui n'existe plus : l'attendu d'un comptage est le solde des mouvements de
+    son auteur depuis toujours, pas depuis une ouverture.
+
+    ⚠ JAMAIS DE TOTAL INTER-DEVISES. En RDC le tiroir contient physiquement
+      des francs ET des dollars ; les additionner dans un scalaire est la faute
+      que ce projet a corrigée partout ailleurs.
+    """
+
+    count = models.ForeignKey(
+        CashCount,
+        on_delete=models.CASCADE,
+        related_name='currencies',
+    )
+    currency = models.CharField(max_length=3)
+
+    #: Ce que le livre de caisse annonce pour le périmètre compté.
+    expected = models.DecimalField(
+        max_digits=15, decimal_places=2, default=Decimal('0.00')
+    )
+
+    #: Ce qui a été trouvé dans le tiroir.
+    #:
+    #: ⚠ NUL N'EST PAS ZÉRO, et c'est la distinction qui porte tout : un tiroir
+    #:   peut n'avoir reçu que des francs un jour où personne n'a payé en
+    #:   dollars. Écrire zéro affirmerait qu'on a regardé et trouvé vide ;
+    #:   `null` dit qu'on n'a pas regardé.
+    counted = models.DecimalField(
+        max_digits=15, decimal_places=2, null=True, blank=True
+    )
+
+    #: ``counted - expected``. Nul tant que la devise n'est pas comptée.
+    difference = models.DecimalField(
+        max_digits=15, decimal_places=2, null=True, blank=True
+    )
+
+    class Meta:
+        db_table = 'cash_count_currencies'
+        ordering = ['currency']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['count', 'currency'],
+                name='unique_cash_count_currency',
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.count_id} · {self.currency}: {self.counted}"

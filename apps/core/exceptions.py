@@ -247,8 +247,15 @@ class LotInsuffisant(RefusMetier):
 CODES_REMARQUABLES = (
     'consultation_seule',
     'entrepot_inactif',
-    'session_d_un_autre',
     'stock_insuffisant',
+    # ⚠ `session_d_un_autre` A QUITTÉ CETTE LISTE AVEC SON PRODUCTEUR.
+    #   Le refus vivait dans `SaleCreateSerializer` : vendre exigeait sa propre
+    #   session ouverte. Vendre ne demande plus rien, et la règle qu'il
+    #   protégeait - la vente d'un gérant n'entre pas dans le tiroir d'un
+    #   caissier - est devenue une CONDITION de rattachement, pas un refus.
+    # L'entrepôt d'une vente (`apps/sales/entrepot.py`) : il ne se déduit plus
+    # d'une caisse, et le vendeur doit dire lequel il sert.
+    'entrepot_requis',
     # « Ma journée » d'un caissier ne se filtre pas (`reports/ma_journee.py`).
     'journee_personnelle',
     # L'assortiment (`apps/inventory/assortiment.py`) : un article qui n'est
@@ -260,6 +267,9 @@ CODES_REMARQUABLES = (
     'lot_insuffisant',
     'date_peremption_requise',
     'date_peremption_passee',
+    # Le comptage de caisse (`apps/cashbook/comptage.py`) : un dépôt demandé
+    # qui n'est pas au périmètre d'action du compteur.
+    'entrepot_hors_perimetre',
 )
 
 

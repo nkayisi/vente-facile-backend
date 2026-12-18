@@ -346,13 +346,16 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         # Le filtre VOLONTAIRE, lui, reste sans clause `isnull` : un apport sans
         # pièce apparaîtrait sinon sous chaque dépôt, et la somme des dépôts
         # dépasserait le total du tiroir.
+        #
+        # ⚠ ET IL CASCADE, IL N'UNIT PAS. Comparer en OU faisait répondre une
+        #   dépense de A payée au tiroir de B aux deux filtres à la fois, donc
+        #   compter la même charge deux fois - le défaut que ce commentaire
+        #   dénonçait tout en le commettant. Voir `apps/cashbook/entrepot.py`.
+        from apps.cashbook.entrepot import expression_entrepot
+
         wid, uid = self._perimetre_voulu(request)
         if wid:
-            qs = qs.filter(
-                Q(sale__warehouse_id=wid)
-                | Q(expense__warehouse_id=wid)
-                | Q(session__register__warehouse_id=wid)
-            )
+            qs = qs.annotate(_depot=expression_entrepot()).filter(_depot=wid)
         if uid:
             qs = qs.filter(created_by_id=uid)
         return qs

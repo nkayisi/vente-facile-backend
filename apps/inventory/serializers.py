@@ -65,6 +65,9 @@ class WarehouseDetailSerializer(serializers.ModelSerializer):
             'id', 'name', 'code', 'branch', 'branch_name',
             'address', 'manager', 'manager_name',
             'is_default', 'is_active',
+            # L'en-tête de ticket vit désormais ici : c'est le dépôt qui
+            # désigne l'établissement physique dont le papier porte l'adresse.
+            'receipt_header', 'receipt_footer',
             'stock_value', 'locations', 'created_at', 'updated_at'
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']

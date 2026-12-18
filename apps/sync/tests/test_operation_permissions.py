@@ -56,8 +56,8 @@ class ContratDesPermissionsTests(APITestCase):
         permission d'un côté fait échouer le test en nommant l'autre.
         """
         from apps.cashbook.views import (
-            CashMovementViewSet, ExpenseCategoryViewSet, ExpenseViewSet,
-            IncomeCategoryViewSet,
+            CashCountViewSet, CashMovementViewSet, ExpenseCategoryViewSet,
+            ExpenseViewSet, IncomeCategoryViewSet,
         )
         from apps.contacts.views import CustomerViewSet
         from apps.inventory.views import (
@@ -139,6 +139,11 @@ class ContratDesPermissionsTests(APITestCase):
             'expense.cancel': (ExpenseViewSet, 'cancel'),
             'cash_movement.create': (CashMovementViewSet, 'create'),
             'cash_movement.cancel': (CashMovementViewSet, 'cancel'),
+            # Le comptage de caisse : les deux actes rejouent les deux gestes
+            # de la vue, et portent le même droit - le second n'est pas une
+            # décision d'un autre, c'est la suite du premier.
+            'cash_count.create': (CashCountViewSet, 'create'),
+            'cash_count.adjust': (CashCountViewSet, 'inscrire_ecart'),
             'income_category.create': (IncomeCategoryViewSet, 'create'),
             'expense_category.create': (ExpenseCategoryViewSet, 'create'),
             # `partial_update`, comme le back-office : les deux vues y

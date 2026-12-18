@@ -146,7 +146,11 @@ EFFACES_PAR_LA_REMISE_A_ZERO = [
     ('inventory', 'StockBatch'),
     ('inventory', 'Stock'),
 
-    # --- La caisse.
+    # --- La caisse. Les comptages sont des pièces de l'essai, pas des traces
+    # de l'éditeur : ils partent avec les mouvements qu'ils mettaient en
+    # balance. Enfant d'abord, comme partout dans cette liste.
+    ('cashbook', 'CashCountCurrency'),
+    ('cashbook', 'CashCount'),
     ('cashbook', 'CashMovement'),
     ('cashbook', 'Expense'),
 

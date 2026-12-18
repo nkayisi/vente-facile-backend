@@ -1649,14 +1649,10 @@ def cash_movement_cancel(ctx, payload):
 
 
 def _entrepot_du_mouvement(mouvement):
-    """L'entrepôt d'un mouvement de caisse, par les trois chemins de son périmètre."""
-    if mouvement.sale_id:
-        return mouvement.sale.warehouse_id
-    if mouvement.expense_id:
-        return mouvement.expense.warehouse_id
-    if mouvement.session_id:
-        return mouvement.session.register.warehouse_id
-    return None
+    """L'entrepôt d'un mouvement de caisse. Voir `apps/cashbook/entrepot.py`."""
+    from apps.cashbook.entrepot import entrepot_du_mouvement
+
+    return entrepot_du_mouvement(mouvement)
 
 
 def _categorie_de_caisse(ctx, payload, ecriture, lecture):
@@ -1873,3 +1869,96 @@ def requisition_approve(ctx, payload):
 @handler('requisition.reject', permission='requisitions.approve')
 def requisition_reject(ctx, payload):
     return _transition_requisition(ctx, payload, 'reject')
+
+
+# -------------------------------------------------------- comptage de caisse
+#
+# ┌──────────────────────────────────────────────────────────────────────────┐
+# │ ON COMPTE SON TIROIR AU COMPTOIR, ET SOUVENT SANS RÉSEAU.                │
+# │                                                                          │
+# │ C'est la raison d'être de ces deux actes, et c'était déjà celle du Z :   │
+# │ le caissier compte, imprime, range son tiroir et rentre ; l'opération    │
+# │ part plus tard, et le papier porte déjà son numéro définitif. Un         │
+# │ comptage qui exigerait le réseau ne se ferait pas.                       │
+# └──────────────────────────────────────────────────────────────────────────┘
+
+@handler('cash_count.create', permission='cashbook.count')
+def cash_count_create(ctx, payload):
+    """
+    Enregistre un comptage, par le service que la vue appelle aussi.
+
+    ⚠ `reference` ET `id` SE LISENT DANS LE CORPS BRUT, pas dans le serializer,
+      et c'est voulu : un client REST de `/cash-counts/` ne doit pas choisir le
+      numéro d'un document, alors qu'un terminal le porte déjà sur son papier.
+      Le serializer reste donc le contrat du back-office, et le journal ajoute
+      ce que seule une série d'appareil justifie. Voir l'encadré de
+      `enregistrer_comptage`.
+    """
+    from apps.cashbook import comptage as regles
+    from apps.cashbook.serializers import (
+        CashCountCreateSerializer, CashCountSerializer,
+    )
+
+    entree = CashCountCreateSerializer(data=payload)
+    entree.is_valid(raise_exception=True)
+    donnees = entree.validated_data
+
+    # Le MÊME corps que la vue : `warehouses` absent vaut « tous mes dépôts »,
+    # `[]` vaut « hors dépôt », et un dépôt hors périmètre LÈVE.
+    depots = regles.entrepots_du_comptage(ctx.membership, donnees.get('warehouses'))
+
+    comptage = _refus_si_impossible_cashbook(
+        regles.enregistrer_comptage,
+        ctx.organization,
+        auteur=ctx.user,
+        entrepots=depots,
+        comptes=donnees['counts'],
+        notes=donnees.get('notes', ''),
+        reference=payload.get('reference') or None,
+        count_id=payload.get('id'),
+    )
+    return {
+        'id': str(comptage.id),
+        'reference': comptage.reference,
+        'server_ids': {'cash_count': str(comptage.id)},
+        'authoritative': CashCountSerializer(comptage).data,
+    }
+
+
+@handler('cash_count.adjust', permission='cashbook.count')
+def cash_count_adjust(ctx, payload):
+    """
+    Inscrit l'écart d'un comptage en caisse : un ajustement par devise.
+
+    ⚠ L'ACTE DÉPEND DE SON COMPTAGE (`dependsOn` côté terminal) : mis en file
+      derrière une création encore en attente, il arriverait sur une pièce que
+      le serveur n'a pas vue et serait refusé DÉFINITIVEMENT - le motif pour
+      lequel `_objet_de_lorg` refuse plutôt que de réessayer.
+
+    ⚠ LE COMPTAGE EST CHERCHÉ PAR SON IDENTIFIANT, ET BORNÉ À L'ORGANISATION
+      SEULEMENT : son périmètre est déjà figé par le M2M qu'il porte, et le
+      droit d'inscrire vient de `cashbook.count`. Le borner une seconde fois
+      par l'entrepôt d'action refuserait au compteur d'aligner son propre
+      tiroir le lendemain d'un changement d'affectation.
+    """
+    from apps.cashbook import comptage as regles
+    from apps.cashbook.models import CashCount
+    from apps.cashbook.serializers import CashCountSerializer, InscrireEcartSerializer
+
+    _require(payload, 'cash_count')
+    comptage = _objet_de_lorg(CashCount, ctx, payload['cash_count'], 'Comptage')
+
+    entree = InscrireEcartSerializer(data=payload)
+    entree.is_valid(raise_exception=True)
+
+    _refus_si_impossible_cashbook(
+        regles.inscrire_ecart,
+        comptage,
+        auteur=ctx.user,
+        motif=entree.validated_data['reason'],
+    )
+    comptage.refresh_from_db()
+    return {
+        'server_ids': {'cash_count': str(comptage.id)},
+        'authoritative': CashCountSerializer(comptage).data,
+    }

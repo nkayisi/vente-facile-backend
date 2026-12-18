@@ -384,6 +384,7 @@ class PermissionService:
             # Livre de caisse
             'cashbook.view', 'cashbook.view_reports',
             'cashbook.create_movement', 'cashbook.cancel_movement', 'cashbook.delete_movement',
+            'cashbook.count',
             'cashbook.create_expense', 'cashbook.approve_expense', 'cashbook.delete_expense',
             'cashbook.pay_expense',
             'cashbook.manage_categories',
@@ -435,7 +436,7 @@ class PermissionService:
             'reports.view', 'reports.export', 'reports.create', 'reports.delete',
             # Livre de caisse
             'cashbook.view', 'cashbook.view_reports',
-            'cashbook.create_movement', 'cashbook.cancel_movement',
+            'cashbook.create_movement', 'cashbook.cancel_movement', 'cashbook.count',
             'cashbook.create_expense', 'cashbook.approve_expense',
             'cashbook.pay_expense',
             'cashbook.manage_categories',
@@ -504,7 +505,7 @@ class PermissionService:
             # Le caissier soumet sa dépense puis la PAIE une fois approuvée :
             # les billets sortent de son tiroir, et figurent dans son Z.
             'cashbook.view', 'cashbook.create_expense', 'cashbook.pay_expense',
-            'cashbook.create_movement', 'cashbook.view_reports',
+            'cashbook.create_movement', 'cashbook.view_reports', 'cashbook.count',
             # Dashboard
             'dashboard.view',
         ],

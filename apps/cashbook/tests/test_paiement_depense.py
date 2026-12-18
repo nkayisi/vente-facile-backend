@@ -144,22 +144,34 @@ class CircuitDuCaissierTests(_Base):
         self.assertEqual(session.expected_balance, Decimal('48000.00'))
         self.assertEqual(session.difference, Decimal('0.00'))
 
-    def test_en_especes_SANS_CAISSE_OUVERTE_le_paiement_est_refuse(self):
+    # ┌──────────────────────────────────────────────────────────────────────┐
+    # │ CES DEUX TESTS SONT RETOURNÉS, PAS SUPPRIMÉS.                           │
+    # │                                                                        │
+    # │ Ils affirmaient le refus `caisse_fermee` : payer en espèces demandait  │
+    # │ d'ouvrir un comptoir. Vendre et payer ne demandent plus rien, donc le  │
+    # │ refus part - et un test qui décrit fidèlement un comportement faux le  │
+    # │ rend permanent. Ils affirment désormais la règle réelle : l'argent     │
+    # │ sort, et il sort du dépôt de la dépense.                                │
+    # └──────────────────────────────────────────────────────────────────────┘
+    def test_en_especes_SANS_CAISSE_OUVERTE_le_paiement_passe(self):
         depense = self._depense(self.cashier_a, statut='approved')
         reponse = self._agir(self.cashier_a, depense, 'pay')
-        self.assertEqual(reponse.status_code, status.HTTP_400_BAD_REQUEST, reponse.data)
-        self.assertEqual(reponse.data['code'], 'caisse_fermee')
+        self.assertEqual(reponse.status_code, status.HTTP_200_OK, reponse.data)
         depense.refresh_from_db()
-        self.assertEqual(depense.status, 'approved')
-        self.assertFalse(CashMovement.objects.filter(expense=depense).exists())
+        self.assertEqual(depense.status, 'paid')
+        mouvement = CashMovement.objects.get(expense=depense)
+        self.assertIsNone(mouvement.session_id)
+        self.assertEqual(mouvement.direction, 'out')
+        # L'argent sort du dépôt de la dépense, plus d'un tiroir.
+        self.assertEqual(mouvement.warehouse_id, depense.warehouse_id)
 
-    def test_le_moyen_especes_explicite_exige_aussi_la_caisse(self):
+    def test_le_moyen_especes_explicite_n_exige_plus_la_caisse(self):
         depense = self._depense(self.cashier_a, statut='approved')
         reponse = self._agir(
             self.cashier_a, depense, 'pay', payment_method=str(self.especes.id),
         )
-        self.assertEqual(reponse.status_code, status.HTTP_400_BAD_REQUEST, reponse.data)
-        self.assertEqual(reponse.data['code'], 'caisse_fermee')
+        self.assertEqual(reponse.status_code, status.HTTP_200_OK, reponse.data)
+        self.assertTrue(CashMovement.objects.filter(expense=depense).exists())
 
     def test_en_mobile_money_aucune_caisse_n_est_exigee(self):
         depense = self._depense(self.cashier_a, statut='approved')
@@ -280,14 +292,17 @@ class LeJournalAppliqueLesMemesReglesTests(_Base):
         self.assertEqual(verdict['verdict'], 'applied', verdict)
         self.assertEqual(CashMovement.objects.get(expense=depense).session_id, session.id)
 
-    def test_sans_caisse_le_journal_refuse_avec_le_code(self):
+    def test_sans_caisse_le_journal_applique_quand_meme(self):
+        """Retourné : le journal refusait `caisse_fermee`, l'obligation est levée."""
         depense = self._depense(self.cashier_a, statut='approved')
         verdict = self._journal(
             self.cashier_a, 'expense.pay', {'expense': str(depense.id)},
             '6a1e0000-0000-4000-8000-000000000002',
         )
-        self.assertEqual(verdict['verdict'], 'rejected', verdict)
-        self.assertEqual(verdict['errors']['code'], 'caisse_fermee', verdict)
+        self.assertEqual(verdict['verdict'], 'applied', verdict)
+        mouvement = CashMovement.objects.get(expense=depense)
+        self.assertIsNone(mouvement.session_id)
+        self.assertEqual(mouvement.warehouse_id, depense.warehouse_id)
 
     def test_le_gerant_n_approuve_pas_la_sienne_depuis_le_terminal(self):
         depense = self._depense(self.manager, statut='pending')

@@ -1198,59 +1198,48 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
     def validate(self, data):
         """Validations globales de la vente."""
         items = data.get('items', [])
-        warehouse = data.get('warehouse')
         is_pos = data.get('is_pos', True)
-        register = data.get('register')
-
-        # Vente POS : la caisse est obligatoire
-        if is_pos and not register:
-            raise serializers.ValidationError({
-                'register': "Une caisse est obligatoire pour une vente POS."
-            })
-
-        # ┌──────────────────────────────────────────────────────────────────┐
-        # │ L'ENTREPÔT SE DÉDUIT DE LA CAISSE AVANT TOUT CONTRÔLE.           │
-        # │                                                                  │
-        # │ Il ne l'était qu'à l'enregistrement, APRÈS le contrôle de        │
-        # │ périmètre de la vue : un caissier qui ne l'envoyait pas lisait   │
-        # │ « Un entrepôt est requis pour votre compte », et le verrou        │
-        # │ d'inventaire comme le stock se vérifiaient sans entrepôt. Le      │
-        # │ contrôle vit ici, pour la vue comme pour le journal du terminal. │
-        # └──────────────────────────────────────────────────────────────────┘
-        if not warehouse and register is not None and register.warehouse_id:
-            warehouse = register.warehouse
-            data['warehouse'] = warehouse
-        requete = self.context.get('request')
-        if requete is not None:
-            exiger_entrepot_actionnable_requete(
-                requete, getattr(warehouse, 'id', None), allow_none=True,
-            )
 
         # Récupérer l'organisation
         organization_id = self.context['request'].headers.get('X-Organization-ID')
         from apps.organizations.models import Organization
         org = Organization.objects.get(id=organization_id)
+
+        # ┌──────────────────────────────────────────────────────────────────────┐
+        # │ VENDRE NE DEMANDE PLUS D'OUVRIR QUOI QUE CE SOIT.                    │
+        # │                                                                      │
+        # │ La caisse portait DEUX choses : l'obligation, et l'entrepôt. Le      │
+        # │ refus « Une caisse est obligatoire pour une vente POS » part, et     │
+        # │ l'entrepôt vient du VENDEUR - du corps qu'il envoie, sinon de son    │
+        # │ unique dépôt. `apps/sales/entrepot.py` porte la règle, et dit        │
+        # │ pourquoi on ne devine jamais entre plusieurs.                        │
+        # │                                                                      │
+        # │ Le contrôle vit ICI, avant le verrou d'inventaire et le stock :      │
+        # │ il les a vus tous deux se vérifier sans entrepôt, du temps où il     │
+        # │ n'était posé qu'à l'enregistrement. La vue et le journal du          │
+        # │ terminal y passent tous deux : la parité reste structurelle.         │
+        # └──────────────────────────────────────────────────────────────────────┘
+        from .entrepot import exiger_entrepot_de_la_vente
+
+        requete = self.context.get('request')
+        membership = get_membership_for_request(requete) if requete is not None else None
+        warehouse = exiger_entrepot_de_la_vente(data, membership)
+        if requete is not None:
+            exiger_entrepot_actionnable_requete(requete, warehouse.id)
         
         # Vérifier si des produits sont bloqués par un inventaire en cours
         from apps.inventory.models import InventorySession
         product_ids = [item['product'].id for item in items]
         request = self.context.get('request')
-        wh_filter = None
-        if warehouse:
-            wh_filter = [warehouse.pk]
-        elif request:
-            m = get_membership_for_request(request)
-            if m:
-                scoped = entrepots_actionnables(m)
-                if scoped is not None:
-                    wh_filter = scoped
-
-        if wh_filter is not None and len(wh_filter) == 0:
-            locked_product_ids = set()
-        else:
-            locked_product_ids = InventorySession.get_all_locked_product_ids(
-                org, warehouse_ids=wh_filter
-            )
+        # L'entrepôt est TOUJOURS connu ici : `exiger_entrepot_de_la_vente` l'a
+        # posé, ou il a refusé. Le repli sur les entrepôts du membre, et la
+        # garde du périmètre vide, ne servaient qu'à une vente sans dépôt - le
+        # verrou d'inventaire et le stock se vérifiaient alors sur tout
+        # l'établissement, ou sur rien.
+        wh_filter = [warehouse.pk]
+        locked_product_ids = InventorySession.get_all_locked_product_ids(
+            org, warehouse_ids=wh_filter
+        )
         
         blocked_products = []
         for item in items:
@@ -1276,6 +1265,9 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
         # │ qui ne se vend plus ici enverrait chercher une marchandise que  │
         # │ l'entrepôt n'a pas le droit de vendre.                           │
         # └──────────────────────────────────────────────────────────────────┘
+        # ⚠ CES DEUX GARDES `if warehouse` NE PEUVENT PLUS ÊTRE FAUSSES depuis
+        #   que l'entrepôt est exigé plus haut. Elles restent par ceinture, et
+        #   non parce qu'une vente pourrait en manquer : il n'y en a plus.
         if warehouse:
             from apps.inventory.assortiment import exiger_disponibles
 
@@ -1494,64 +1486,34 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
         validated_data['organization'] = org
         validated_data['sold_by'] = request.user
 
-        # Récupérer la session active si POS
-        if validated_data.get('is_pos') and validated_data.get('register'):
+        # ┌──────────────────────────────────────────────────────────────────────┐
+        # │ LA POSE DE LA SESSION SURVIT, ET SEULS LES REFUS PARTENT.            │
+        # │                                                                      │
+        # │ C'est contre-intuitif : on retire l'obligation, pas l'écriture.      │
+        # │ Un terminal resté sur l'ancienne version imprime son Z depuis SA     │
+        # │ table locale et rattache ses ventes à la session qu'il a ouverte.    │
+        # │ Si le serveur cessait de les rattacher, le tirage lui redescendrait  │
+        # │ des ventes sans session, et son Z du soir annoncerait un tiroir      │
+        # │ SANS ses ventes - un document comptable faux, imprimé et remis.      │
+        # │                                                                      │
+        # │ Elle part avec la colonne, quand le parc est passé.                  │
+        # │                                                                      │
+        # │ ⚠ ON N'ATTACHE QUE SA PROPRE SESSION, ET CE N'EST PLUS UN REFUS.     │
+        # │   Le refus `session_d_un_autre` part - vendre ne demande plus        │
+        # │   rien - mais la CONDITION reste : rattacher la vente d'un gérant    │
+        # │   à la session d'un caissier ferait annoncer au Z de ce caissier     │
+        # │   un excédent qu'il n'a pas encaissé. La vente se fait ; elle        │
+        # │   n'entre simplement dans le tiroir de personne d'autre.             │
+        # └──────────────────────────────────────────────────────────────────────┘
+        if validated_data.get('register'):
             session = RegisterSession.objects.filter(
                 register=validated_data['register'],
-                status='open'
+                status='open',
+                opened_by_id=request.user.id,
             ).first()
+            if session is not None:
+                validated_data['session'] = session
 
-            # Vente POS sans session ouverte → refus
-            if session is None:
-                raise serializers.ValidationError({
-                    'register': "Aucune session ouverte sur cette caisse. "
-                                "Veuillez ouvrir une session avant d'encaisser."
-                })
-
-            # ┌──────────────────────────────────────────────────────────────┐
-            # │ ON NE VEND QUE DANS SA PROPRE SESSION, QUEL QUE SOIT LE RÔLE.│
-            # │                                                              │
-            # │ Un gérant pouvait vendre dans la session d'un caissier : ses │
-            # │ ventes entraient dans un tiroir qu'il ne comptait pas, et le │
-            # │ Z du caissier annonçait un excédent qu'il n'avait pas        │
-            # │ encaissé. Une session se CLÔTURE par tout membre de          │
-            # │ l'entrepôt ; elle ne sert à VENDRE qu'à celui qui l'a        │
-            # │ ouverte. Les autres ouvrent la leur, sur une autre caisse.   │
-            # └──────────────────────────────────────────────────────────────┘
-            if session.opened_by_id != request.user.id:
-                qui = session.opened_by.full_name if session.opened_by else "un autre utilisateur"
-                raise serializers.ValidationError({
-                    'register': ErrorDetail(
-                        f"Cette caisse est tenue par {qui} : on ne vend que dans sa "
-                        "propre session. Ouvrez la vôtre sur une autre caisse.",
-                        code='session_d_un_autre',
-                    )
-                })
-
-            validated_data['session'] = session
-
-            # Si pas de warehouse spécifié, utiliser celui de la caisse
-            if not validated_data.get('warehouse') and validated_data['register'].warehouse:
-                validated_data['warehouse'] = validated_data['register'].warehouse
-        
-        # Fallback: utiliser l'entrepôt par défaut si aucun n'est spécifié
-        if not validated_data.get('warehouse'):
-            from apps.inventory.models import Warehouse
-            default_warehouse = Warehouse.objects.filter(
-                organization=org,
-                is_default=True,
-                is_active=True,
-                is_deleted=False
-            ).first()
-            if not default_warehouse:
-                default_warehouse = Warehouse.objects.filter(
-                    organization=org,
-                    is_active=True,
-                    is_deleted=False
-                ).first()
-            if default_warehouse:
-                validated_data['warehouse'] = default_warehouse
-        
         # Créer la vente
         sale = Sale.objects.create(**validated_data)
         warehouse = sale.warehouse

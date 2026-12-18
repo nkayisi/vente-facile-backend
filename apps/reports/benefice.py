@@ -389,16 +389,16 @@ LIBELLES_GROUPES = OrderedDict([
 
 def depot_derive_expr() -> Coalesce:
     """
-    L'entrepôt d'une sortie : celui de sa vente, de sa dépense, ou de la caisse.
+    L'entrepôt d'une sortie : le sien, sinon celui de sa pièce, sinon du tiroir.
 
-    C'est la règle du rapport par entrepôt. ⚠ Jamais un OU des trois chemins
-    pour FILTRER : une dépense de A payée depuis le tiroir de B passerait le
-    filtre A ET le filtre B, et la même charge compterait dans deux entrepôts.
+    C'est la règle du rapport par entrepôt. ⚠ Jamais un OU des chemins pour
+    FILTRER : une dépense de A payée depuis le tiroir de B passerait le filtre
+    A ET le filtre B, et la même charge compterait dans deux entrepôts. C'est
+    une ATTRIBUTION, donc une cascade - voir `apps/cashbook/entrepot.py`.
     """
-    return Coalesce(
-        'sale__warehouse_id', 'expense__warehouse_id', 'session__register__warehouse_id',
-        output_field=UUIDField(),
-    )
+    from apps.cashbook.entrepot import expression_entrepot
+
+    return expression_entrepot()
 
 
 def sorties_de_la_fenetre(mouvements, debut: date, fin: date):

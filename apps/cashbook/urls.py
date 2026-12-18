@@ -9,6 +9,7 @@ from .views import (
     ExpenseCategoryViewSet,
     ExpenseViewSet,
     CashMovementViewSet,
+    CashCountViewSet,
 )
 
 router = DefaultRouter()
@@ -16,6 +17,7 @@ router.register(r'income-categories', IncomeCategoryViewSet, basename='income-ca
 router.register(r'expense-categories', ExpenseCategoryViewSet, basename='expense-category')
 router.register(r'expenses', ExpenseViewSet, basename='expense')
 router.register(r'cash-movements', CashMovementViewSet, basename='cash-movement')
+router.register(r'cash-counts', CashCountViewSet, basename='cash-count')
 
 app_name = 'cashbook'
 

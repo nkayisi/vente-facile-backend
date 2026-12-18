@@ -3,7 +3,10 @@ Serializers pour le module Livre de Caisse.
 """
 from rest_framework import serializers
 from django.utils import timezone
-from .models import IncomeCategory, ExpenseCategory, Expense, CashMovement
+from .models import (
+    CashCount, CashCountCurrency, CashMovement, Expense, ExpenseCategory,
+    IncomeCategory,
+)
 
 
 # =============================================================================
@@ -546,3 +549,80 @@ class CashMovementDetailSerializer(CashMovementListSerializer):
         if obj.cancelled_by:
             return f"{obj.cancelled_by.first_name} {obj.cancelled_by.last_name}".strip() or obj.cancelled_by.email
         return None
+
+
+# =============================================================================
+# COMPTAGE DE CAISSE
+# =============================================================================
+
+class CashCountCurrencySerializer(serializers.ModelSerializer):
+    """Une devise d'un comptage : attendu, compté, écart."""
+
+    class Meta:
+        model = CashCountCurrency
+        fields = ['currency', 'expected', 'counted', 'difference']
+        read_only_fields = fields
+
+
+class CashCountSerializer(serializers.ModelSerializer):
+    """
+    Un comptage, tel qu'on le relit.
+
+    ⚠ `warehouse_names` est NOMMÉ, pas déduit : le ticket et l'écran doivent
+      dire sur quels dépôts le comptage portait, et un identifiant ne le dit à
+      personne. Une liste vide veut dire « hors dépôt », jamais « tous ».
+    """
+
+    counted_by_name = serializers.SerializerMethodField()
+    warehouse_names = serializers.SerializerMethodField()
+    currencies = CashCountCurrencySerializer(many=True, read_only=True)
+
+    class Meta:
+        model = CashCount
+        fields = [
+            'id', 'reference', 'counted_at', 'counted_by', 'counted_by_name',
+            'warehouses', 'warehouse_names', 'notes', 'adjusted', 'currencies',
+        ]
+        read_only_fields = fields
+
+    def get_counted_by_name(self, obj):
+        if not obj.counted_by:
+            return None
+        complet = f"{obj.counted_by.first_name} {obj.counted_by.last_name}".strip()
+        return complet or obj.counted_by.email
+
+    def get_warehouse_names(self, obj):
+        return [w.name for w in obj.warehouses.all()]
+
+
+class CashCountCreateSerializer(serializers.Serializer):
+    """
+    Ce qu'un écran envoie pour enregistrer un comptage.
+
+    ⚠ CE N'EST PAS UN `ModelSerializer`, et il n'écrit rien lui-même : le
+      corps vit dans `comptage.enregistrer_comptage`, que la vue ET l'acte du
+      journal appellent. La parité des deux surfaces est structurelle, pas
+      surveillée.
+
+    ⚠ `warehouses` ABSENT N'EST PAS `[]`. Absent, la vue résout le périmètre du
+      compteur (tous ses dépôts) ; `[]` dit « hors dépôt », ce qu'un membre
+      sans affectation compte. Les confondre ferait compter l'argent de toute
+      la boutique à qui n'en sert aucune part.
+    """
+
+    warehouses = serializers.ListField(
+        child=serializers.UUIDField(), required=False, allow_empty=True
+    )
+    #: ``{devise: montant}``. Une devise absente n'est PAS comptée : elle n'est
+    #: pas comptée à zéro, et le document écrit « non compté ».
+    counts = serializers.DictField(
+        child=serializers.DecimalField(max_digits=15, decimal_places=2),
+        allow_empty=False,
+    )
+    notes = serializers.CharField(required=False, allow_blank=True, default='')
+
+
+class InscrireEcartSerializer(serializers.Serializer):
+    """Le motif de l'inscription : il entre en caisse et ne se devine pas."""
+
+    reason = serializers.CharField(min_length=5, trim_whitespace=True)

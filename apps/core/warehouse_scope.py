@@ -515,14 +515,22 @@ def filter_cash_movement_queryset(
     etendue: Optional[Etendue] = None,
 ) -> QuerySet:
     """
-    Le périmètre d'un mouvement de caisse : il se DÉRIVE, par trois chemins
-    (la vente, la dépense, la session et son comptoir), et il est STRICT.
+    Le périmètre d'un mouvement de caisse, et il est STRICT.
 
     Un apport sans tiroir est une opération d'ÉTABLISSEMENT, au même titre
     qu'un loyer : il reste au propriétaire et à la case « consulter tous ».
     Seule exception, celle de l'en-tête : un membre borné par auteur voit ses
     PROPRES mouvements rattachés à rien.
+
+    ⚠ C'EST UNE LECTURE, DONC ELLE UNIT - la colonne `warehouse` ET les trois
+      anciennes jointures. Un terminal resté sur l'ancienne version produit
+      encore des mouvements que seule la session rattache, et une ligne sortie
+      du périmètre de son gérant ne se signale par rien : elle disparaît. Voir
+      `apps/cashbook/entrepot.py`, qui porte la règle et dit quand les trois
+      branches tombent.
     """
+    from apps.cashbook.entrepot import dans_les_entrepots, sans_entrepot
+
     if membership is None:
         return queryset
     ids = entrepots_du_perimetre(membership, nature, etendue)
@@ -530,15 +538,9 @@ def filter_cash_movement_queryset(
     if ids is not None:
         if not ids:
             return queryset.none()
-        dans_mes_entrepots = (
-            Q(sale__warehouse_id__in=ids)
-            | Q(expense__warehouse_id__in=ids)
-            | Q(session__register__warehouse_id__in=ids)
-        )
+        dans_mes_entrepots = dans_les_entrepots(ids)
         if borne:
-            dans_mes_entrepots |= Q(
-                sale__isnull=True, expense__isnull=True, session__isnull=True
-            )
+            dans_mes_entrepots |= sans_entrepot()
         queryset = queryset.filter(dans_mes_entrepots)
     if borne:
         queryset = queryset.filter(created_by_id=membership.user_id)

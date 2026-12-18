@@ -167,6 +167,19 @@ def _movement(organization, *, direction, movement_type, amount, description,
     # saisi hors ligne porte l'heure du tiroir, pas celle de la poussée.
     links.setdefault('movement_date', maintenant())
 
+    # ┌──────────────────────────────────────────────────────────────────────┐
+    # │ L'ENTREPÔT SE POSE ICI, ET NULLE PART AILLEURS.                      │
+    # │                                                                      │
+    # │ Dix fonctions créent des mouvements. Demander à chacune de poser le  │
+    # │ dépôt, c'est garantir qu'une l'oubliera - et un mouvement sans dépôt │
+    # │ sort du livre de caisse de son gérant sans que rien ne le dise.      │
+    # │ L'appelant qui le SAIT le passe (une saisie manuelle, une dépense    │
+    # │ payée) ; les autres le laissent dériver de la pièce qu'ils           │
+    # │ rattachent déjà. Voir `apps/cashbook/entrepot.py`.                   │
+    # └──────────────────────────────────────────────────────────────────────┘
+    from .entrepot import entrepot_a_la_saisie
+    links['warehouse'] = entrepot_a_la_saisie(links)
+
     return CashMovement.objects.create(
         organization=organization,
         reference=ReferenceGenerator.generate_cash_movement_reference(organization),
@@ -486,6 +499,16 @@ def create_manual_cash_movement(serializer, *, organization, user, **extra):
     montant = serializer.validated_data['amount']
     sens = serializer.validated_data['direction']
     precedent = _get_last_balance(organization, devise)
+    session = get_open_session_for_user(organization, user)
+
+    # ⚠ L'ENTREPÔT DIT CE QUE LA CASCADE DISAIT, ET RIEN DE PLUS.
+    #   Celui du tiroir d'abord : c'est par la session que cette saisie
+    #   trouvait son dépôt, et poser autre chose la ferait paraître dans le
+    #   livre d'un second gérant. Le défaut du membre n'est le recours que
+    #   lorsque rien ne la rattache - c'est-à-dire, bientôt, toujours.
+    from .entrepot import entrepot_a_la_saisie, entrepot_par_defaut
+    depot = (entrepot_a_la_saisie({'session': session})
+             or entrepot_par_defaut(organization, user))
 
     return serializer.save(
         organization=organization,
@@ -493,7 +516,8 @@ def create_manual_cash_movement(serializer, *, organization, user, **extra):
         currency=devise,
         exchange_rate=taux,
         balance_after=precedent + montant if sens == 'in' else precedent - montant,
-        session=get_open_session_for_user(organization, user),
+        session=session,
+        warehouse=depot,
         created_by=user,
         **extra,
     )
@@ -794,15 +818,24 @@ def pay_expense(
         champs.append('payment_reference')
 
     if not expense.cash_movements.filter(is_cancelled=False).exists():
+        # ┌──────────────────────────────────────────────────────────────────┐
+        # │ PAYER EN ESPÈCES NE DEMANDE PLUS DE CAISSE OUVERTE.                  │
+        # │                                                                     │
+        # │ Le refus `caisse_fermee` renvoyait le payeur ouvrir un comptoir      │
+        # │ avant de sortir un billet de son tiroir. L'argent sort désormais du  │
+        # │ depôt de la dépense, que `_movement` pose depuis la pièce.           │
+        # │                                                                     │
+        # │ ⚠ LE RATTACHEMENT RESTE, ET SEUL LE REFUS PART. Un terminal resté    │
+        # │   sur l'ancienne version tire son Z des mouvements rattachés à sa     │
+        # │   session (`attendu_par_devise`) : cesser de les rattacher ferait    │
+        # │   annoncer à son tiroir un EXCÉDENT du montant de chaque dépense      │
+        # │   payée - un document comptable faux, imprimé et remis. C'est le     │
+        # │   même raisonnement que la pose conditionnelle de la session sur     │
+        # │   une vente, et il tombe avec la colonne, quand le parc est passé.   │
+        # └──────────────────────────────────────────────────────────────────┘
         session = None
         if _est_en_especes(expense.payment_method):
             session = _session_pour(expense.organization, user)
-            if session is None:
-                raise TransitionRefusee(
-                    "Ouvrez votre caisse pour payer en espèces, ou choisissez "
-                    "un autre moyen de paiement.",
-                    code='caisse_fermee',
-                )
         create_cash_movement_for_expense(expense, user=user, session=session)
 
     expense.status = 'paid'

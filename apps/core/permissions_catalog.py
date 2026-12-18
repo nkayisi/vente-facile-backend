@@ -9,6 +9,7 @@ PERMISSION_CATALOG = frozenset(
     {
         "cashbook.approve_expense",
         "cashbook.cancel_movement",
+        "cashbook.count",
         "cashbook.create_expense",
         "cashbook.create_movement",
         "cashbook.delete_expense",

@@ -168,15 +168,29 @@ class FermerTests(_Entrepots):
         self.assertEqual(reponse.status_code, status.HTTP_400_BAD_REQUEST, reponse.data)
         self.assertEqual(self._code(reponse), 'entrepot_principal')
 
-    def test_une_caisse_ouverte_bloque_et_se_nomme(self):
+    def test_une_caisse_ouverte_NE_BLOQUE_PLUS(self):
+        """
+        RETOURNÉ : le blocage `session_ouverte` demandait de clôturer avant de
+        fermer un dépôt. Vendre ne demande plus d'ouvrir un comptoir, donc il
+        n'y a plus de comptoir à clôturer - et ce que le blocage protégeait,
+        des ventes rattachées à un tiroir qu'on ferme, l'est désormais par
+        l'entrepôt que chaque vente porte. Ce qui bloque encore, ce sont les
+        documents en cours : transferts en route et inventaires ouverts.
+        """
+        # Le caissier garde un dépôt : sans cela c'est `seul_entrepot_actif`
+        # qui refuse, et le test passerait pour une raison qui n'est pas la
+        # sienne.
+        OrganizationMembership.objects.get(user=self.caissier_b).assigned_warehouses.set(
+            [self.depot_a]
+        )
         RegisterSession.objects.create(
             organization=self.org, register=self.caisse_b, opened_by=self.caissier_b,
             opening_balance=Decimal('0'), status='open',
         )
         reponse = self._patch(self.owner, self.depot_b, {'is_active': False})
-        self.assertEqual(reponse.status_code, status.HTTP_400_BAD_REQUEST, reponse.data)
-        self.assertEqual(self._code(reponse), 'session_ouverte')
-        self.assertIn('Caisse B', reponse.json()['detail'])
+        self.assertEqual(reponse.status_code, status.HTTP_200_OK, reponse.data)
+        self.depot_b.refresh_from_db()
+        self.assertFalse(self.depot_b.is_active)
 
     def test_un_transfert_en_route_bloque(self):
         StockTransfer.objects.create(

@@ -46,6 +46,24 @@ class Warehouse(TenantSoftDeleteModel):
     # faux par `inventory/0021` et fermée à toute écriture.
     allow_negative_stock = models.BooleanField(default=False, editable=False)
 
+    # ┌──────────────────────────────────────────────────────────────────────┐
+    # │ L'EN-TÊTE DU TICKET DÉMÉNAGE DU COMPTOIR AU DÉPÔT.                   │
+    # │                                                                      │
+    # │ Il se réglait par CAISSE (`Register.receipt_header`), parce que      │
+    # │ c'était la caisse qui imprimait. Elle disparaît ; le dépôt reste, et │
+    # │ c'est lui qui désigne désormais l'établissement physique dont le     │
+    # │ papier porte l'adresse. Ce qui était réglé sur les comptoirs est     │
+    # │ repris par `inventory/0026`.                                         │
+    # │                                                                      │
+    # │ Vide, l'en-tête de l'ORGANISATION s'applique : ces deux champs       │
+    # │ COMPLÈTENT, ils n'écrasent pas - c'est la règle déjà posée le        │
+    # │ 2026-08-26, quand `receipt_header` écrasait le bloc d'identité.      │
+    # └──────────────────────────────────────────────────────────────────────┘
+    receipt_header = models.TextField(
+        blank=True, help_text="S'ajoute à l'en-tête de l'établissement sur les tickets de ce dépôt.")
+    receipt_footer = models.TextField(
+        blank=True, help_text="S'ajoute au pied de page des tickets de ce dépôt.")
+
     objects = TenantSoftDeleteManager()
 
     class Meta:

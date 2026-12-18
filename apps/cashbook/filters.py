@@ -47,9 +47,19 @@ class CashMovementFilter(django_filters.FilterSet):
         fields = ['direction', 'movement_type', 'is_cancelled', 'currency']
 
     def filter_warehouse(self, queryset, name, value):
-        """Les trois chemins par lesquels un mouvement se rattache à un dépôt."""
-        return queryset.filter(
-            Q(sale__warehouse_id=value)
-            | Q(expense__warehouse_id=value)
-            | Q(session__register__warehouse_id=value)
-        )
+        """
+        Le dépôt auquel ce mouvement APPARTIENT, un seul.
+
+        ⚠ IL COMPARAIT EN OU, ET C'ÉTAIT FAUX. Une dépense du dépôt A payée
+          depuis le tiroir de B répondait au filtre A ET au filtre B : la même
+          sortie se comptait deux fois, et la somme des dépôts dépassait le
+          tiroir. C'est exactement ce que la docstring de `depot_derive_expr`
+          refusait pendant que ce filtre le faisait. Une ATTRIBUTION se
+          cascade - voir `apps/cashbook/entrepot.py`.
+
+        ⚠ Changement VISIBLE, et voulu : un mouvement qui paraissait sous deux
+          dépôts n'en garde qu'un, celui de sa pièce.
+        """
+        from .entrepot import expression_entrepot
+
+        return queryset.annotate(_depot=expression_entrepot()).filter(_depot=value)
