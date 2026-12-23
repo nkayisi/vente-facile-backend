@@ -1,15 +1,15 @@
 """
-Le bénéfice : brut et net séparés, et une dépense ne le touche que si c'est une charge.
+Le bénéfice : AUCUNE dépense ne le touche, jamais.
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ « QUAND ON FAIT UNE DÉPENSE, ÇA DÉDUIT LE BÉNÉFICE. »                        │
 │                                                                              │
-│ Signalé par les marchands. Quatre calculs coexistaient, et aucun n'était     │
-│ juste partout : le rapport par entrepôt retirait toute dépense, brouillon    │
-│ compris ; le net retirait l'achat de marchandises une seconde fois (son coût │
-│ est déjà dans les ventes) et l'argent que le propriétaire prend pour lui ;   │
-│ le tableau de bord calculait le brut en TTC sur les seules ventes réglées ;  │
-│ aucun ne déduisait les retours. Ces tests tiennent la règle arrêtée.         │
+│ Signalé par les marchands, deux fois. La première correction avait gardé un  │
+│ « bénéfice net » (brut moins les charges payées) : comme toute catégorie est │
+│ une charge tant que le propriétaire n'a rien confirmé, toute dépense payée   │
+│ le faisait baisser. Décision du 2026-12-20 : le net n'existe plus. Ces tests │
+│ tiennent la règle : quelle que soit la dépense, de quelque nature, le        │
+│ bénéfice ne bouge pas d'un sou - alors que la CAISSE, elle, baisse.          │
 └──────────────────────────────────────────────────────────────────────────────┘
 
 ⚠ LE DEMANDEUR EST LE GÉRANT, un rôle BORNÉ : le propriétaire sort en amont de
@@ -34,8 +34,7 @@ from apps.inventory.models import Warehouse
 from apps.organizations.models import OrganizationMembership
 from apps.products.models import Product
 from apps.reports import benefice
-from apps.sales.models import Register, Sale, SaleItem, SaleReturn, SaleReturnItem
-from apps.sales.register_sessions import open_register_session
+from apps.sales.models import Sale, SaleItem, SaleReturn, SaleReturnItem
 from apps.sales.tests._helpers import make_org_with_users
 
 D = Decimal
@@ -59,6 +58,9 @@ class _Base(APITestCase):
         self.retrait = ExpenseCategory.objects.create(
             organization=self.org, name='Retrait du propriétaire',
             nature=natures.RETRAIT_PROPRIETAIRE,
+        )
+        self.equipement = ExpenseCategory.objects.create(
+            organization=self.org, name='Équipement', nature=natures.EQUIPEMENT,
         )
         self.savon = Product.objects.create(
             organization=self.org, name='Savon', slug='savon', sku='SAV-1',
@@ -106,7 +108,7 @@ class _Base(APITestCase):
         return vente, items
 
     def _payer(self, categorie, montant, *, wh='a', quand=None, devise='CDF', taux='1',
-               annule=False, date_depense=None, session=None):
+               annule=False, date_depense=None):
         """Une dépense PAYÉE : la dépense, et la sortie de caisse qui la porte."""
         entrepot = {'a': self.wh_a, 'b': getattr(self, 'wh_b', None), None: None}[wh]
         quand = quand or timezone.now()
@@ -117,7 +119,7 @@ class _Base(APITestCase):
             expense_date=date_depense or timezone.localdate(quand), status='paid',
         )
         CashMovement.objects.create(
-            organization=self.org, expense=depense, session=session,
+            organization=self.org, expense=depense,
             direction='out', movement_type='expense', amount=D(montant),
             currency=devise, exchange_rate=D(taux), reference=self._ref('MVT'),
             description='Paiement', movement_date=quand, created_by=self.gerant,
@@ -125,10 +127,11 @@ class _Base(APITestCase):
         )
         return depense
 
-    def _sortie(self, montant, *, categorie=None, type_='other_out', session=None,
+    def _sortie(self, montant, *, categorie=None, type_='other_out', wh=None,
                 vente=None, quand=None):
+        entrepot = {'a': self.wh_a, 'b': getattr(self, 'wh_b', None), None: None}[wh]
         return CashMovement.objects.create(
-            organization=self.org, expense_category=categorie, session=session,
+            organization=self.org, expense_category=categorie, warehouse=entrepot,
             sale=vente, direction='out', movement_type=type_, amount=D(montant),
             currency='CDF', exchange_rate=D('1'), reference=self._ref('MVT'),
             description='Sortie', movement_date=quand or timezone.now(),
@@ -169,38 +172,54 @@ class _Base(APITestCase):
         return None if valeur is None else D(str(valeur))
 
 
-class UneDepenseNeToucheQueLeNetTests(_Base):
+class UneDepenseNeToucheJamaisLeBeneficeTests(_Base):
 
     def setUp(self):
         super().setUp()
-        # 2 savons à 50 : CA HT 100, coût 20, brut 80.
+        # 2 savons à 50 : CA HT 100, coût 20, bénéfice 80.
         self._vente([(self.savon, '2', '50')])
 
-    def test_une_charge_payee_ne_touche_PAS_le_brut(self):
-        self._payer(self.loyer, '30')
+    def _le_benefice_n_a_pas_bouge(self):
+        """Le bénéfice vaut 80, et aucun champ du net ne retire quoi que ce soit."""
         m = self._marges()
         self.assertEqual(self._dec(m['gross_profit']), D('80.00'))
-        self.assertEqual(self._dec(m['total_expenses']), D('30.00'))
-        self.assertEqual(self._dec(m['net_profit']), D('50.00'))
-        self.assertEqual(
-            [(c['name'], self._dec(c['amount']), c['count']) for c in m['charges_by_category']],
-            [('Loyer', D('30.00'), 1)],
-        )
+        # Champs DÉPRÉCIÉS, servis aux terminaux en service : le net vaut le
+        # bénéfice, les charges zéro, rien n'est listé.
+        self.assertEqual(self._dec(m['net_profit']), D('80.00'))
+        self.assertEqual(self._dec(m['total_expenses']), D('0.00'))
+        self.assertEqual(m['charges_by_category'], [])
+        self.assertEqual(m['hors_benefice'], [])
+        self.assertIsNone(m['net_profit_unavailable_reason'])
+        return m
 
-    def test_une_charge_compte_au_jour_du_PAIEMENT(self):
-        """
-        Saisie il y a quarante jours et payée aujourd'hui : elle compte. Saisie
-        aujourd'hui et payée il y a quarante jours : elle ne compte pas. C'est
-        le jour où l'argent sort qui fait la charge.
-        """
-        il_y_a_40 = timezone.now() - timedelta(days=40)
-        self._payer(self.loyer, '30', date_depense=timezone.localdate(il_y_a_40))
-        self._payer(self.loyer, '999', quand=il_y_a_40,
-                    date_depense=timezone.localdate())
-        m = self._marges()
-        self.assertEqual(self._dec(m['total_expenses']), D('30.00'))
+    def test_une_charge_payee_ne_change_pas_le_benefice(self):
+        self._payer(self.loyer, '30')
+        self._le_benefice_n_a_pas_bouge()
 
-    def test_brouillon_rejetee_et_sortie_annulee_ne_comptent_pas(self):
+    def test_aucune_nature_ne_change_le_benefice(self):
+        """Charge, achat de marchandises, retrait, équipement : le même 80."""
+        for categorie in (self.loyer, self.achat, self.retrait, self.equipement):
+            self._payer(categorie, '500')
+        self._le_benefice_n_a_pas_bouge()
+
+    def test_une_sortie_de_caisse_ne_change_pas_le_benefice(self):
+        self._sortie('15', categorie=self.loyer, wh='a')   # sortie manuelle catégorisée
+        self._sortie('25', wh='a')                         # sans catégorie
+        self._le_benefice_n_a_pas_bouge()
+
+    def test_une_nature_changee_ne_change_rien(self):
+        self._payer(self.loyer, '30')
+        self.loyer.nature = natures.EQUIPEMENT
+        self.loyer.save()
+        self._le_benefice_n_a_pas_bouge()
+
+    def test_une_categorie_sans_nature_ne_change_rien(self):
+        """Une nature `NULL` valait « charge » : elle ne vaut plus rien."""
+        self._payer(self.loyer, '30')
+        ExpenseCategory.objects.filter(pk=self.loyer.pk).update(nature='')
+        self._le_benefice_n_a_pas_bouge()
+
+    def test_brouillon_rejetee_et_sortie_annulee_ne_changent_rien(self):
         for statut in ('draft', 'pending', 'approved', 'rejected', 'cancelled'):
             Expense.objects.create(
                 organization=self.org, category=self.loyer, warehouse=self.wh_a,
@@ -209,67 +228,49 @@ class UneDepenseNeToucheQueLeNetTests(_Base):
                 expense_date=timezone.localdate(), status=statut,
             )
         self._payer(self.loyer, '700', annule=True)
-        m = self._marges()
-        self.assertEqual(self._dec(m['total_expenses']), D('0.00'))
-        self.assertEqual(self._dec(m['net_profit']), D('80.00'))
+        self._le_benefice_n_a_pas_bouge()
 
-    def test_achat_de_marchandises_et_retrait_sont_HORS_benefice(self):
+    def test_une_charge_en_USD_ne_change_pas_le_benefice(self):
+        self._payer(self.loyer, '10', devise='USD', taux='2800')
+        self._le_benefice_n_a_pas_bouge()
+
+    def test_une_charge_d_un_autre_jour_ne_change_rien(self):
+        il_y_a_40 = timezone.now() - timedelta(days=40)
+        self._payer(self.loyer, '30', quand=il_y_a_40)
+        self._payer(self.loyer, '999')
+        self._le_benefice_n_a_pas_bouge()
+
+    def test_le_tableau_de_bord_ne_bouge_pas(self):
+        self._payer(self.loyer, '300')
+        r = self.client.get(
+            f'/api/v1/organizations/{self.org.id}/dashboard/', {'period': 'month'},
+            HTTP_X_ORGANIZATION_ID=str(self.org.id),
+        )
+        self.assertEqual(r.status_code, status.HTTP_200_OK, r.data)
+        self.assertEqual(self._dec(r.data['cards']['gross_profit']['value']), D('80.00'))
+
+    def test_le_rapport_par_entrepot_ne_bouge_pas_mais_la_caisse_baisse(self):
         """
-        L'achat de la marchandise revendue : son coût est DÉJÀ dans le coût des
-        articles vendus. Le retirer aussi le comptait deux fois.
+        Le bénéfice reste 80 ; la CAISSE, elle, enregistre la sortie : c'est
+        voulu, un solde de caisse baisse quand de l'argent sort.
         """
-        self._payer(self.achat, '500')
-        self._payer(self.retrait, '40')
-        m = self._marges()
-        self.assertEqual(self._dec(m['total_expenses']), D('0.00'))
-        self.assertEqual(self._dec(m['net_profit']), D('80.00'))
-        hors = {h['key']: (self._dec(h['amount']), h['count']) for h in m['hors_benefice']}
-        self.assertEqual(hors[natures.ACHAT_MARCHANDISES], (D('500.00'), 1))
-        self.assertEqual(hors[natures.RETRAIT_PROPRIETAIRE], (D('40.00'), 1))
+        avant = self._get('by-warehouse')['total']
+        self._payer(self.loyer, '300')
+        apres = self._get('by-warehouse')
+        total = apres['total']
+        self.assertEqual(self._dec(total['gross_profit']), self._dec(avant['gross_profit']))
+        self.assertEqual(self._dec(total['net_profit']), self._dec(total['gross_profit']))
+        self.assertEqual(self._dec(total['charges_total']), D('0.00'))
+        self.assertEqual(
+            self._dec(total['cash_out']) - self._dec(avant['cash_out']), D('300.00'),
+        )
+        for ligne in apres['warehouses']:
+            self.assertEqual(self._dec(ligne['net_profit']), self._dec(ligne['gross_profit']))
 
-    def test_une_nature_changee_reecrit_le_net(self):
-        """La nature se lit au jour du rapport : un reclassement corrige le passé."""
-        self._payer(self.loyer, '30')
-        self.loyer.nature = natures.EQUIPEMENT
-        self.loyer.save()
-        self.assertEqual(self._dec(self._marges()['net_profit']), D('80.00'))
-
-    def test_une_sortie_manuelle_categorisee_compte_et_une_depense_UNE_fois(self):
-        """
-        La sortie saisie au comptoir porte sa catégorie directement ; la dépense
-        payée la porte par sa dépense. Les deux comptent, et la dépense une
-        seule fois (la dépense ET sa sortie ne s'additionnent pas).
-        """
-        session = open_register_session(self.org, self.d['register'].id, self.gerant)
-        self._sortie('15', categorie=self.loyer, session=session)
-        self._payer(self.loyer, '30')
-        m = self._marges()
-        self.assertEqual(self._dec(m['total_expenses']), D('45.00'))
-        self.assertEqual(m['charges_by_category'][0]['count'], 2)
-
-    def test_une_sortie_SANS_categorie_n_est_pas_une_charge(self):
-        session = open_register_session(self.org, self.d['register'].id, self.gerant)
-        self._sortie('25', session=session)
-        m = self._marges()
-        self.assertEqual(self._dec(m['total_expenses']), D('0.00'))
-        hors = {h['key']: self._dec(h['amount']) for h in m['hors_benefice']}
-        self.assertEqual(hors[benefice.NON_CLASSEES], D('25.00'))
-
-    def test_la_monnaie_rendue_n_est_jamais_une_charge(self):
+    def test_la_monnaie_rendue_ne_change_rien(self):
         vente = Sale.objects.filter(organization=self.org).first()
         self._sortie('7', categorie=self.loyer, type_='change', vente=vente)
-        self.assertEqual(self._dec(self._marges()['total_expenses']), D('0.00'))
-
-    def test_une_charge_en_USD_est_convertie_au_taux_fige(self):
-        self._payer(self.loyer, '10', devise='USD', taux='2800')
-        self.assertEqual(self._dec(self._marges()['total_expenses']), D('28000.00'))
-
-    def test_une_marge_au_dela_de_mille_pour_cent_ne_fait_pas_500(self):
-        """Une journée creuse où l'on paie le loyer : la marge nette dépasse -1000 %."""
-        self._payer(self.loyer, '50000')
-        m = self._marges()
-        self.assertEqual(self._dec(m['net_profit']), D('-49920.00'))
-        self.assertEqual(self._dec(m['net_margin_percentage']), D('-49920.00'))
+        self._le_benefice_n_a_pas_bouge()
 
 
 class LesVentesTests(_Base):
@@ -474,7 +475,7 @@ class UnSeulBrutPartoutTests(_Base):
         self.assertEqual(self._dec(r['total']['gross_profit']), brut)
 
 
-class FiltresEtNetTests(_Base):
+class FiltresEtBeneficeTests(_Base):
 
     def setUp(self):
         super().setUp()
@@ -482,53 +483,24 @@ class FiltresEtNetTests(_Base):
             organization=self.org, branch=self.d['branch'], name='Dépôt Bravo', code='WH-B',
         )
         self.adhesion.assigned_warehouses.set([self.wh_a, self.wh_b])
-        caisse_b = Register.objects.create(
-            organization=self.org, branch=self.d['branch'], warehouse=self.wh_b,
-            name='Caisse B', code='CB',
-        )
-        self.session_b = open_register_session(self.org, caisse_b.id, self.gerant)
         self._vente([(self.savon, '2', '50')])
 
-    def test_une_charge_tombe_dans_UN_seul_entrepot(self):
-        """
-        Une dépense de A payée au tiroir de B est une charge de A. Une charge
-        d'établissement payée au tiroir de B est une charge de B. ⚠ Filtrer par
-        un OU des trois chemins compterait la première dans les deux.
-        """
-        self._payer(self.loyer, '100', wh='a', session=self.session_b)
-        self._payer(self.loyer, '40', wh=None, session=self.session_b)
-        a = self._marges(warehouse=str(self.wh_a.id))
-        b = self._marges(warehouse=str(self.wh_b.id))
-        self.assertEqual(self._dec(a['total_expenses']), D('100.00'))
-        self.assertEqual(self._dec(b['total_expenses']), D('40.00'))
-
-    def test_le_net_n_est_pas_calcule_pour_un_vendeur_choisi(self):
+    def test_un_filtre_vendeur_ou_entrepot_ne_fait_pas_apparaitre_de_depense(self):
         self._payer(self.loyer, '30')
         m = self._marges(user=str(self.gerant.id))
         self.assertEqual(self._dec(m['gross_profit']), D('80.00'))
-        self.assertIsNone(m['net_profit'])
-        self.assertIsNone(m['total_expenses'])
-        self.assertEqual(m['net_profit_unavailable_reason'], benefice.NET_POUR_UN_VENDEUR)
-
-    def test_le_net_n_est_pas_calcule_pour_qui_ne_voit_que_ses_ventes(self):
-        caissier = self.d['cashier_a']
-        adhesion = OrganizationMembership.objects.get(user=caissier, organization=self.org)
-        adhesion.extra_permissions = ['reports.view']
-        adhesion.save()
-        self._vente([(self.huile, '1', '100')], vendeur=caissier)
-        self._payer(self.loyer, '30')
-        m = self._marges(qui=caissier)
-        self.assertEqual(self._dec(m['gross_profit']), D('80.00'))
-        self.assertIsNone(m['net_profit'])
-        self.assertEqual(m['net_profit_unavailable_reason'], benefice.NET_SUR_SES_VENTES)
+        self.assertEqual(self._dec(m['net_profit']), D('80.00'))
+        self.assertEqual(self._dec(m['total_expenses']), D('0.00'))
+        self.assertIsNone(m['net_profit_unavailable_reason'])
+        b = self._marges(warehouse=str(self.wh_b.id))
+        self.assertEqual(self._dec(b['total_expenses']), D('0.00'))
 
 
-class UnLecteurBorneNeCompteQueSesEntrepotsTests(_Base):
+class UnLecteurBorneNeCompteQueSaCaisseTests(_Base):
     """
-    Une dépense de A payée au tiroir de B : un gérant de B seul la voit (elle est
-    sortie de son tiroir), mais c'est une charge de A. Elle entrait dans son
-    bénéfice net et tombait sous « Sans entrepôt » dans son rapport par
-    entrepôt, charges ET caisse.
+    Un gérant de B seul ne compte, dans les colonnes de CAISSE de son rapport
+    par entrepôt, que les sorties qui dérivent chez lui. Le bénéfice, lui, ne
+    porte aucune dépense.
     """
 
     def setUp(self):
@@ -537,55 +509,42 @@ class UnLecteurBorneNeCompteQueSesEntrepotsTests(_Base):
             organization=self.org, branch=self.d['branch'], name='Dépôt Bravo', code='WH-B',
         )
         self.adhesion.assigned_warehouses.set([self.wh_a, self.wh_b])
-        caisse_b = Register.objects.create(
-            organization=self.org, branch=self.d['branch'], warehouse=self.wh_b,
-            name='Caisse B', code='CB',
-        )
-        session_b = open_register_session(self.org, caisse_b.id, self.gerant)
         # Le gérant ne lit plus que B.
         self.adhesion.assigned_warehouses.set([self.wh_b])
-        self._payer(self.loyer, '100', wh='a', session=session_b)   # charge de A
-        self._payer(self.loyer, '30', wh='b', session=session_b)    # charge de B
+        self._payer(self.loyer, '100', wh='a')   # sortie de A
+        self._payer(self.loyer, '30', wh='b')    # sortie de B
         self._payer(self.loyer, '40', wh=None)                      # établissement
 
-    def test_le_net_d_un_gerant_de_B_ne_porte_pas_la_charge_de_A(self):
-        self.assertEqual(self._dec(self._marges()['total_expenses']), D('30.00'))
-
-    def test_son_rapport_par_entrepot_n_a_pas_d_ecart(self):
+    def test_son_rapport_par_entrepot_n_a_pas_d_ecart_de_caisse(self):
         r = self._get('by-warehouse')
         self.assertEqual([l['warehouse_name'] for l in r['warehouses']], ['Dépôt Bravo'])
         ligne = r['warehouses'][0]
-        self.assertEqual(self._dec(ligne['charges_total']), D('30.00'))
-        self.assertEqual(self._dec(r['total']['charges_total']), D('30.00'))
         self.assertEqual(self._dec(ligne['cash_out']), D('30.00'))
         self.assertEqual(self._dec(r['total']['cash_out']), D('30.00'))
+        self.assertEqual(self._dec(ligne['charges_total']), D('0.00'))
 
-    def test_le_proprietaire_range_chaque_charge_chez_elle(self):
+    def test_le_proprietaire_range_chaque_sortie_chez_elle(self):
         r = self._get('by-warehouse', qui=self.d['owner'])
         par_nom = {l['warehouse_name']: l for l in r['warehouses']}
-        self.assertEqual(self._dec(par_nom['Dépôt Bravo']['charges_total']), D('30.00'))
-        self.assertEqual(self._dec(par_nom[self.wh_a.name]['charges_total']), D('100.00'))
+        self.assertEqual(self._dec(par_nom['Dépôt Bravo']['cash_out']), D('30.00'))
+        self.assertEqual(self._dec(par_nom[self.wh_a.name]['cash_out']), D('100.00'))
         # L'écart du propriétaire ne porte que l'établissement : 170 - 130 = 40.
-        self.assertEqual(self._dec(r['total']['charges_total']), D('170.00'))
         self.assertEqual(self._dec(r['total']['cash_out']), D('170.00'))
+        self.assertEqual(self._dec(r['total']['charges_total']), D('0.00'))
 
 
 class UneMargeExtremeSeLitTests(_Base):
     """
-    Un CA d'un centime et une charge d'un milliard : la marge nette vaut
-    -10 000 000 099 900 %, quatorze chiffres avant la virgule. Le sérialiseur la
-    portait sur douze et le rapport répondait 500.
+    Un CA d'un centime pour 10 de coût : la marge vaut -99 900 %. Le sérialiseur
+    la portait sur cinq chiffres et le rapport répondait 500.
     """
 
     def test_le_rapport_rend_la_marge_entiere(self):
         self._vente([(self.savon, '1', '0.01')])
-        self._payer(self.loyer, '1000000000')
         m = self._marges()
-        # Brut : 0,01 - 10 de coût = -9,99. Net : -9,99 - 1 000 000 000.
-        self.assertEqual(self._dec(m['net_profit']), D('-1000000009.99'))
-        self.assertEqual(
-            self._dec(m['net_margin_percentage']), D('-10000000099900.00'),
-        )
+        # Bénéfice : 0,01 - 10 de coût = -9,99.
+        self.assertEqual(self._dec(m['gross_profit']), D('-9.99'))
+        self.assertEqual(self._dec(m['gross_margin_percentage']), D('-99900.00'))
 
 
 class BudgetDeRequetesTests(_Base):

@@ -13,7 +13,7 @@ La monnaie se calcule depuis les billets remis, avec un seul arrondi.
 Établissement en dollars, franc congolais à 2 300 (taux enregistré
 0,000434782609, douze décimales, comme le serveur le stocke).
 
-Le rôle est BORNÉ : un caissier, qui vend dans sa session.
+Le rôle est BORNÉ : un caissier, qui vend dans son entrepôt.
 """
 from decimal import Decimal
 
@@ -24,7 +24,7 @@ from apps.cashbook.models import CashMovement
 from apps.contacts.models import Customer
 from apps.inventory.models import Stock
 from apps.products.models import Product
-from apps.sales.models import Payment, RegisterSession, Sale
+from apps.sales.models import Payment, Sale
 from apps.sales.services import resolve_change
 from apps.settings.models import Currency, OrganizationCurrency
 
@@ -59,10 +59,6 @@ class _Base(APITestCase):
         from apps.settings.services import CurrencyService
         CurrencyService.invalidate_cache(self.org)
 
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'), status='open',
-        )
         self.produit = Product.objects.create(
             organization=self.org, name='Article', sku='ART-M',
             cost_price=Decimal('100.00'), selling_price=Decimal('575.00'),
@@ -79,7 +75,6 @@ class _Base(APITestCase):
     def _vendre(self, reglements, monnaie_en, total='575.00', sale_type='retail'):
         self.client.force_authenticate(user=self.cashier_a)
         payload = {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': sale_type,
             'is_pos': True,

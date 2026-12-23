@@ -8,7 +8,7 @@ Parité du LIVRE DE CAISSE entre le back-office et le terminal.
 │ `expense.create` et `cash_movement.create` appellent `serializer.save()` en  │
 │ direct et ne rejouent JAMAIS le `perform_create` de leur vue. Or c'est lui   │
 │ qui pose `organization` (une FK NON NULLE sans défaut), la référence, la     │
-│ devise résolue, le solde du tiroir PAR DEVISE, la session ouverte et         │
+│ devise résolue, le solde du tiroir PAR DEVISE, l'entrepôt de l'auteur et     │
 │ `created_by`. Aucun signal ne le remplace.                                   │
 │                                                                              │
 │ Ce fichier est le premier geste du chantier de parité : il établit le mode   │
@@ -20,16 +20,14 @@ Parité du LIVRE DE CAISSE entre le back-office et le terminal.
 et confirmée à ses dépens par le lot 11 : `accessible_warehouse_ids` sort en
 amont pour un propriétaire, si bien que la moitié du code de périmètre n'est
 jamais exécutée. Le caissier est ici le bon rôle : c'est lui qui tient le
-tiroir, et c'est sa session que `get_open_session_for_user` doit retrouver.
+tiroir, et c'est son entrepôt qui doit se retrouver sur le mouvement.
 """
 from decimal import Decimal
 
-from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.cashbook.models import CashMovement, Expense, ExpenseCategory
-from apps.sales.models import RegisterSession
 from apps.sales.tests._helpers import make_org_with_users
 from apps.settings.models import Currency, OrganizationCurrency
 
@@ -58,12 +56,6 @@ class _CaisseBaseTest(APITestCase):
 
         self.categorie = ExpenseCategory.objects.create(
             organization=self.org, name='Transport', code='TRA',
-        )
-        # La session du CAISSIER : `get_open_session_for_user` la cherche par
-        # `opened_by`, et c'est elle qui doit se retrouver sur le mouvement.
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.cashier_a,
-            opening_balance=Decimal('0'), status='open', opened_at=timezone.now(),
         )
         self.client.force_authenticate(user=self.cashier_a)
 
@@ -190,7 +182,6 @@ class MouvementCaisseParityTests(_CaisseBaseTest):
             'currency': 'CDF',
             'description': 'Apport du gérant',
             'movement_date': '2026-08-31T09:00:00Z',
-            'session': str(self.session.id),
         }
 
     def test_le_terminal_peut_enregistrer_un_mouvement(self):
@@ -229,9 +220,9 @@ class MouvementCaisseParityTests(_CaisseBaseTest):
         # le calcule pas laisse le livre de caisse à zéro pour toujours.
         self.assertIsNotNone(par_le_journal.balance_after)
         self.assertEqual(par_le_journal.balance_after, Decimal('10000.00'))
-        # La session rattache le mouvement à la caisse, donc au périmètre
-        # entrepôt. Sans elle, il est invisible aux magasiniers.
-        self.assertEqual(par_le_journal.session_id, self.session.id)
+        # Le dépôt du mouvement le rattache au périmètre entrepôt. Sans lui, il
+        # est invisible aux magasiniers.
+        self.assertEqual(par_le_journal.warehouse_id, self.warehouse.id)
         self.assertEqual(par_le_journal.created_by_id, self.cashier_a.id)
 
 

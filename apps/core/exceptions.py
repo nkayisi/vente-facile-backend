@@ -239,9 +239,9 @@ class LotInsuffisant(RefusMetier):
 # │ UN CODE DE CHAMP NE QUITTE PAS LE SERVEUR, SAUF CEUX-LÀ.                    │
 # │                                                                              │
 # │ DRF garde le `code` d'une erreur de champ en mémoire et le JETTE au rendu   │
-# │ JSON : le client reçoit `{"register": "Cette caisse est tenue par…"}`, une  │
+# │ JSON : le client reçoit `{"warehouse": "Cet entrepôt est fermé…"}`, une    │
 # │ phrase, et rien sur quoi réagir. Ces codes-là appellent un geste précis     │
-# │ (relire ses droits, ouvrir sa propre session, choisir un autre entrepôt) :  │
+# │ (relire ses droits, choisir un autre entrepôt) :                            │
 # │ ils remontent au premier niveau, `{"code": …}`, comme un `RefusMetier`.     │
 # └──────────────────────────────────────────────────────────────────────────────┘
 CODES_REMARQUABLES = (

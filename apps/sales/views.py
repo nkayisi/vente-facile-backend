@@ -6,7 +6,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from django_filters.rest_framework import DjangoFilterBackend
-from django.db.models import Sum, Count, F
+from django.db.models import Sum, Count
 from django.utils import timezone
 from decimal import Decimal
 from rest_framework.exceptions import ValidationError as DRFValidationError
@@ -17,267 +17,32 @@ from apps.core.api_mixins import (
     AuditMixin,
     ExportableListMixin,
     WarehouseScopedQuerysetMixin,
-    WarehouseAssertCreateMixin,
     describe_filters,
 )
 from apps.core.warehouse_scope import (
-    ACTION,
     entrepots_actionnables,
     exiger_entrepot_actionnable_requete,
-    filter_queryset_by_related_warehouse,
     get_membership_for_request,
 )
 from apps.core.api_permissions import (
     DENY,
     IsTenantMember, HasActiveSubscription, TenantObjectPermission, HasPermission,
-    has_perm_code, is_manager_or_above,
+    is_manager_or_above,
 )
 from .filters import (
-    QuotationFilter, RegisterSessionFilter, SaleFilter, SaleReturnFilter,
+    QuotationFilter, SaleFilter, SaleReturnFilter,
 )
-from apps.core.adresse import adresse_client
 from .models import (
-    Register, RegisterSession, Sale, SaleItem, PaymentMethod, Payment,
-    SaleReturn, SaleReturnItem, Quotation, QuotationItem
+    Sale, SaleItem, PaymentMethod, Payment,
+    SaleReturn, Quotation
 )
 from .serializers import (
-    RegisterSerializer,
-    RegisterSessionListSerializer, RegisterSessionDetailSerializer,
-    RegisterSessionOpenSerializer, RegisterSessionCloseSerializer,
     PaymentMethodSerializer,
     SaleListSerializer, SaleDetailSerializer, SaleCreateSerializer, SalePaymentSerializer,
     SaleUpdateSerializer,
     SaleReturnListSerializer, SaleReturnDetailSerializer, SaleReturnCreateSerializer,
     QuotationListSerializer, QuotationDetailSerializer, QuotationCreateSerializer
 )
-
-
-# =============================================================================
-# REGISTER VIEWSET
-# =============================================================================
-
-class RegisterViewSet(
-    WarehouseScopedQuerysetMixin,
-    WarehouseAssertCreateMixin,
-    TenantViewSetMixin,
-    AuditMixin,
-    viewsets.ModelViewSet,
-):
-    """
-    ViewSet pour la gestion des caisses.
-    
-    Endpoints:
-    - GET /registers/ : Liste des caisses
-    - POST /registers/ : Créer une caisse
-    - GET /registers/{id}/ : Détail d'une caisse
-    - PUT/PATCH /registers/{id}/ : Modifier une caisse
-    - DELETE /registers/{id}/ : Supprimer une caisse
-    """
-    
-    # Ordonné ICI : `ordering` ci-dessous n'est lu que par `OrderingFilter`, que
-    # cette vue n'a pas, et une liste paginée sans ordre peut répéter ou sauter
-    # une caisse d'une page à l'autre (UnorderedObjectListWarning).
-    queryset = Register.objects.all().order_by('name', 'id')
-    serializer_class = RegisterSerializer
-    permission_classes = [IsAuthenticated, IsTenantMember, HasActiveSubscription, HasPermission]
-    filter_backends = [DjangoFilterBackend, filters.SearchFilter]
-    filterset_fields = ['is_active', 'branch']
-    search_fields = ['name', 'code']
-    ordering = ['name']
-    
-    # `organization` : le fonds hérité se range autour de la devise principale.
-    select_related_fields = ['branch', 'warehouse', 'organization']
-
-    warehouse_scope_field = 'warehouse_id'
-    warehouse_scope_include_null = False
-    warehouse_write_required = True
-    warehouse_write_allow_none = False
-    
-    action_permissions = {
-        'list': 'sales.view',
-        'retrieve': 'sales.view',
-        'create': 'sales.manage_registers',
-        'update': 'sales.manage_registers',
-        'partial_update': 'sales.manage_registers',
-        'destroy': 'sales.manage_registers',
-    }
-
-
-# =============================================================================
-# REGISTER SESSION VIEWSET
-# =============================================================================
-
-class RegisterSessionViewSet(
-    WarehouseScopedQuerysetMixin,
-    TenantViewSetMixin,
-    viewsets.ModelViewSet,
-):
-    """
-    ViewSet pour la gestion des sessions de caisse.
-    
-    Endpoints:
-    - GET /register-sessions/ : Liste des sessions
-    - GET /register-sessions/{id}/ : Détail d'une session
-    - POST /register-sessions/open/ : Ouvrir une session
-    - POST /register-sessions/{id}/close/ : Fermer une session
-    - GET /register-sessions/current/ : Session courante de l'utilisateur
-    """
-    
-    queryset = RegisterSession.objects.all()
-    permission_classes = [IsAuthenticated, IsTenantMember, HasActiveSubscription, HasPermission]
-    filter_backends = [DjangoFilterBackend, filters.OrderingFilter]
-    filterset_class = RegisterSessionFilter
-    ordering = ['-opened_at']
-    
-    select_related_fields = ['register', 'opened_by', 'closed_by']
-
-    # Filtre par l'entrepôt de la caisse : uniquement les sessions dont la
-    # caisse est dans le périmètre ``assigned_warehouses`` du membre (owner : tout).
-    warehouse_scope_field = 'register__warehouse_id'
-    warehouse_scope_include_null = False
-    
-    action_permissions = {
-        'list': 'sales.view',
-        'retrieve': 'sales.view',
-        'open': 'sales.create',
-        'close': 'sales.create',
-        'current': 'sales.view',
-        # Une session de caisse s'ouvre par `open` et se ferme par `close` :
-        # ces deux actes portent l'héritage des fonds par devise, le
-        # périmètre entrepôt et le comptage. Un POST direct en fabriquerait
-        # une sans rien de tout cela.
-        'create': DENY,
-    }
-    
-    # Sessions en lecture seule sauf pour open/close
-    http_method_names = ['get', 'post', 'head', 'options']
-
-    def get_serializer_class(self):
-        if self.action == 'list':
-            return RegisterSessionListSerializer
-        elif self.action == 'open':
-            return RegisterSessionOpenSerializer
-        elif self.action == 'close':
-            return RegisterSessionCloseSerializer
-        return RegisterSessionDetailSerializer
-
-    @action(detail=False, methods=['post'])
-    def open(self, request):
-        """
-        Ouvre une nouvelle session de caisse.
-
-        Le corps vit dans `sales.register_sessions`, que le journal
-        d'opérations du terminal appelle aussi : le fonds d'ouverture est
-        hérité PAR DEVISE de la dernière clôture, et une seule écriture de
-        cette arithmétique garantit que les deux surfaces la font pareil.
-        """
-        from .register_sessions import (
-            CaisseIntrouvable, SessionDejaOuverte, SessionPersonnelleOuverte,
-            open_register_session,
-        )
-
-        serializer = RegisterSessionOpenSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-
-        try:
-            session = open_register_session(
-                self.get_organization(),
-                serializer.validated_data['register'],
-                request.user,
-                opening_balance=serializer.validated_data.get('opening_balance'),
-                opening_balances=serializer.validated_data.get('opening_balances'),
-                request=request,
-            )
-        except CaisseIntrouvable as e:
-            return Response({'error': str(e)}, status=status.HTTP_404_NOT_FOUND)
-        except SessionDejaOuverte:
-            # Le contrat de réponse ne bouge pas : le back-office branche son
-            # message sur cette phrase exacte.
-            return Response(
-                {'error': 'Une session est déjà ouverte sur cette caisse'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        except SessionPersonnelleOuverte as e:
-            return Response(
-                {'error': str(e), 'code': 'session_personnelle_ouverte'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        return Response(
-            RegisterSessionDetailSerializer(session).data,
-            status=status.HTTP_201_CREATED,
-        )
-
-    @action(detail=True, methods=['post'])
-    def close(self, request, pk=None):
-        """
-        Ferme une session de caisse.
-
-        - Tout membre ayant accès à l'entrepôt de la caisse peut fermer la
-          session, y compris une session ouverte par un autre utilisateur
-          (``get_object`` est déjà filtré par périmètre entrepôt).
-        - Accepte `counted_balance` / `counted_balances` (comptage manuel) ;
-          calcule l'écart par devise.
-        - Si un écart est non nul, `notes` est obligatoire.
-
-        Le corps vit dans `sales.register_sessions`, que le journal d'opérations du
-        terminal rejoue aussi : le Z de caisse se tire au comptoir, souvent
-        avant que le réseau ne revienne.
-        """
-        from .register_sessions import (
-            NoteRequise, TransitionRefusee, close_register_session,
-        )
-
-        serializer = RegisterSessionCloseSerializer(
-            data=request.data if request.data else {}
-        )
-        serializer.is_valid(raise_exception=True)
-
-        try:
-            session = close_register_session(
-                self.get_object(), request.user, serializer.validated_data,
-                ip=adresse_client(request),
-                agent=request.META.get('HTTP_USER_AGENT', '')[:500],
-            )
-        except NoteRequise as exc:
-            # `notes` et non `error` : contrat publié, sur lequel le
-            # back-office branche son message de champ.
-            return Response({'notes': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-        except TransitionRefusee as exc:
-            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-        return Response(RegisterSessionDetailSerializer(session).data)
-
-
-    @action(detail=False, methods=['get'])
-    def current(self, request):
-        """Retourne la session courante de l'utilisateur."""
-        organization = self.get_organization()
-
-        session_qs = RegisterSession.objects.filter(
-            organization=organization,
-            opened_by=request.user,
-            status='open',
-        ).select_related('register')
-        membership = get_membership_for_request(request)
-        if membership:
-            session_qs = filter_queryset_by_related_warehouse(
-                session_qs,
-                membership,
-                'register__warehouse_id',
-                include_null=False,
-                # ACTION : c'est la session sur laquelle le comptoir va vendre.
-                nature=ACTION,
-            )
-        session = session_qs.first()
-
-        if not session:
-            return Response(
-                {'error': 'Aucune session ouverte'},
-                status=status.HTTP_404_NOT_FOUND
-            )
-        
-        return Response(RegisterSessionDetailSerializer(session).data)
 
 
 # =============================================================================
@@ -489,7 +254,7 @@ class SaleViewSet(
 
             from .serializers import returned_quantity_expression
 
-            queryset = queryset.select_related('register', 'warehouse', 'session').prefetch_related(
+            queryset = queryset.select_related('warehouse').prefetch_related(
                 # ⚠ `__unit` et `__packaging_unit` sont OBLIGATOIRES :
                 # `SaleItemSerializer` lit `product.unit.name` et
                 # `product.packaging_unit.name` pour écrire « 3 casiers +

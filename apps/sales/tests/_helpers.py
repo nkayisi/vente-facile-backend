@@ -1,6 +1,6 @@
 """
 Helpers partagés pour les tests de l'app sales.
-Évite la duplication entre test_sessions_and_visibility.py et test_payment_flows.py.
+Évite la duplication entre les tests de vente, de paiement et de périmètre.
 """
 from decimal import Decimal
 from datetime import timedelta
@@ -9,7 +9,7 @@ from django.utils import timezone
 from apps.organizations.models import Organization, OrganizationMembership, Branch
 from apps.users.models import User
 from apps.inventory.models import Warehouse
-from apps.sales.models import Register, PaymentMethod
+from apps.sales.models import PaymentMethod
 
 
 def make_user(email, first='F', last='L'):
@@ -31,10 +31,6 @@ def make_org_with_users():
         organization=org, branch=branch,
         name='Main WH', code='MAIN-WH', is_default=True,
     )
-    register = Register.objects.create(
-        organization=org, branch=branch, warehouse=warehouse,
-        name='Caisse 1', code='C1',
-    )
 
     for u, role in [
         (owner, OrganizationMembership.Role.OWNER),
@@ -46,7 +42,7 @@ def make_org_with_users():
             user=u, organization=org, role=role, is_active=True,
         )
         # Donner accès au warehouse principal : sinon WarehouseScopedQuerysetMixin
-        # filtre toutes les ventes/sessions (sauf pour les owners qui ont scope global).
+        # filtre toutes les ventes (sauf pour les owners qui ont scope global).
         if hasattr(m, 'assigned_warehouses') and role != OrganizationMembership.Role.OWNER:
             m.assigned_warehouses.add(warehouse)
 
@@ -79,7 +75,7 @@ def make_org_with_users():
         'owner': owner, 'manager': manager,
         'cashier_a': cashier_a, 'cashier_b': cashier_b,
         'org': org, 'branch': branch,
-        'warehouse': warehouse, 'register': register,
+        'warehouse': warehouse,
     }
 
 

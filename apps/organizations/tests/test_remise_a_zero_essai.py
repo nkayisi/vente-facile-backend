@@ -173,10 +173,8 @@ class RemiseAZeroTests(APITestCase):
         self._poster(self.d['owner'], confirmation=self.org.name)
         self.assertTrue(Product.objects.filter(pk=self.article.pk).exists())
         from apps.inventory.models import Warehouse
-        from apps.sales.models import Register
         self.assertTrue(Warehouse.objects.filter(organization=self.org).exists())
         self.assertTrue(self.org.memberships.exists())
-        self.assertTrue(Register.objects.filter(organization=self.org).exists())
 
     def test_elle_remet_les_COMPTEURS_de_documents_a_zero(self):
         """

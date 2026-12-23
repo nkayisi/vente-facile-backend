@@ -59,7 +59,6 @@ class _StockRestitutionSetup(APITestCase):
             organization=self.org,
             reference='VTE-BASELINE-0001',
             warehouse=self.warehouse,
-            register=self.register,
             status='completed',
             currency='CDF',
             subtotal=Decimal('3200.00'),

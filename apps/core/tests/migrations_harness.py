@@ -62,6 +62,19 @@ class MigrationDataTestCase(TransactionTestCase):
     #: Les modèles historiques APRÈS la migration, posés par `setUp`.
     apps_apres = None
 
+    #: ⚠ À poser quand la migration éprouvée est le JALON d'une chaîne qui
+    #: traverse plusieurs applications (retirer un champ avant de supprimer le
+    #: modèle qu'il désigne) : une migration d'une AUTRE application en dépend.
+    #: Django sait la défaire en reculant - c'est ce qu'il fait pour tout
+    #: `migrate` vers un nœud antérieur - mais le harnais la laissait dans ses
+    #: cibles et se contredisait. Elle sort donc des cibles d'AVANT, et la
+    #: remise à la feuille (`tearDown`) la rejoue.
+    #:
+    #: ⚠ NE PAS LE POSER PAR RÉFLEXE : la dépendance croisée est précisément ce
+    #: que le refus par défaut signale, et il vaut mieux l'apprendre que
+    #: découvrir une migration défaite sans qu'on le sache.
+    defaire_les_dependants = False
+
     #: Posé quand la base n'a pas pu revenir à sa feuille : les tests suivants
     #: de la classe s'écartent en le citant, au lieu d'échouer sur des doublons.
     _base_bloquee = None
@@ -92,14 +105,28 @@ class MigrationDataTestCase(TransactionTestCase):
         graphe = executeur.loader.graph
         autres = [f for f in graphe.leaf_nodes() if f[0] != app]
 
-        if self.migrate_to is not None and noeud == self.migrate_from:
-            for feuille in autres:
-                if self.migrate_to in graphe.forwards_plan(feuille):
-                    raise AssertionError(
-                        f"{feuille[0]}.{feuille[1]} dépend de "
-                        f"{self.migrate_to[0]}.{self.migrate_to[1]} : ce harnais "
-                        f"ne peut pas défaire l'une sans l'autre."
-                    )
+        if self.migrate_to is not None:
+            # ⚠ LES DEUX ÉTAPES : celle d'AVANT (reculer jusqu'à `migrate_from`)
+            #   et celle d'APRÈS (avancer jusqu'à `migrate_to`). Une dépendante
+            #   laissée dans les cibles d'APRÈS ferait AVANCER la chaîne plus
+            #   loin que la migration éprouvée, et le plan mêlerait des
+            #   migrations dans les deux sens.
+            dependantes = [
+                f for f in autres if self.migrate_to in graphe.forwards_plan(f)
+            ]
+            if dependantes and not self.defaire_les_dependants:
+                feuille = dependantes[0]
+                raise AssertionError(
+                    f"{feuille[0]}.{feuille[1]} dépend de "
+                    f"{self.migrate_to[0]}.{self.migrate_to[1]} : ce harnais "
+                    f"ne peut pas défaire l'une sans l'autre. "
+                    f"(`defaire_les_dependants = True` les laisse hors des "
+                    f"cibles : Django les défait en reculant.)"
+                )
+            # ⚠ ELLES SORTENT DES CIBLES, elles ne sont pas « ramenées à leur
+            #   feuille » : cibler leur feuille obligerait Django à garder
+            #   appliqué ce que le recul doit défaire.
+            autres = [f for f in autres if f not in dependantes]
         return autres + [noeud]
 
     # ------------------------------------------------------------- cycle

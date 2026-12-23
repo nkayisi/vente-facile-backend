@@ -2,47 +2,27 @@
 Le BÉNÉFICE, défini une seule fois pour tout le serveur.
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ UNE DÉPENSE NE TOUCHE JAMAIS LE BÉNÉFICE BRUT, ET SEULE UNE CHARGE TOUCHE    │
-│ LE NET.                                                                      │
+│ UNE DÉPENSE NE TOUCHE JAMAIS LE BÉNÉFICE. NULLE PART, EN AUCUN CAS.          │
 │                                                                              │
 │ Signalé par les marchands : « quand on fait une dépense, ça déduit le        │
-│ bénéfice ». Il y avait quatre façons de le calculer, et aucune n'était       │
-│ juste partout :                                                              │
+│ bénéfice ». Décision du 2026-12-20 : le bénéfice n'a qu'une définition, et   │
+│ aucune dépense, de quelque nature qu'elle soit, ne la réduit. Il n'existe    │
+│ donc plus de « bénéfice net » : ni ce module, ni une vue, ni un export ne    │
+│ soustraient de charges. Les dépenses se lisent à part, dans le livre de      │
+│ caisse et les rapports de caisse, où elles font baisser un SOLDE, jamais un  │
+│ bénéfice.                                                                    │
 │                                                                              │
-│ - le rapport par entrepôt retirait des ventes TTC toute dépense, BROUILLON   │
-│   compris, sans retirer le coût des articles vendus ;                        │
-│ - le bénéfice net retirait toute dépense payée, achat de marchandises        │
-│   compris (compté une seconde fois, le coût étant déjà dans les ventes),     │
-│   retrait du propriétaire compris ;                                          │
-│ - le tableau de bord calculait le brut en TTC, sur les seules ventes         │
-│   réglées, sans repli sur le coût du catalogue ;                             │
-│ - aucun ne déduisait les retours clients.                                    │
+│ La règle :                                                                   │
 │                                                                              │
-│ La règle, arrêtée avec l'utilisateur :                                       │
-│                                                                              │
-│ - BRUT = CA hors taxe net (`subtotal - discount_amount`, cagnotte comprise)  │
-│   − coût des articles vendus − part HT des retours + coût des articles       │
-│   revenus en rayon. Toute vente émise compte, crédit compris                 │
+│ - BÉNÉFICE = CA hors taxe net (`subtotal - discount_amount`, cagnotte        │
+│   comprise) − coût des articles vendus − part HT des retours + coût des      │
+│   articles revenus en rayon. Toute vente émise compte, crédit compris        │
 │   (`STATUTS_VENDUS`), au jour de la vente. Un retour compte au jour où il    │
 │   est approuvé.                                                              │
-│ - NET = brut − CHARGES. Une charge est une sortie de caisse non annulée dont │
-│   la catégorie est de nature « charge », au JOUR OÙ L'ARGENT SORT. Un        │
-│   brouillon, une dépense approuvée mais pas payée, un achat de marchandises, │
-│   un retrait du propriétaire ou un équipement n'y entrent jamais.            │
-└──────────────────────────────────────────────────────────────────────────────┘
-
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ LES CHARGES SE LISENT SUR LES SORTIES DE CAISSE, PAS SUR `Expense`.          │
 │                                                                              │
-│ Une dépense payée crée toujours sa sortie, liée par `expense` ; une sortie   │
-│ manuelle du terminal porte directement `expense_category`. Lire la caisse    │
-│ couvre les deux, compte chaque dépense UNE fois, et date la charge au jour   │
-│ du paiement. C'est aussi le classement du bilan de caisse                    │
-│ (`Coalesce(expense__category, expense_category)`) : les charges de ce        │
-│ rapport se rapprochent ligne à ligne du Passif.                              │
-│                                                                              │
-│ ⚠ La monnaie rendue (`change`) n'est jamais une charge : le bilan la range   │
-│ sous les ventes, et ce module suit la même précédence.                       │
+│ ⚠ NE PAS RÉINTRODUIRE de soustraction de dépenses ici « pour que le résultat │
+│ soit complet » : c'est exactement le défaut que cette décision referme.      │
+│ `ExpenseCategory.nature` reste en base mais ne décide plus de rien.          │
 └──────────────────────────────────────────────────────────────────────────────┘
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -61,20 +41,17 @@ partager sans partager leur façon de résoudre le membre.
 """
 from __future__ import annotations
 
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional
 
 from django.db.models import (
-    Case, CharField, Count, DecimalField, ExpressionWrapper, F, Q, Sum, UUIDField,
-    Value, When,
+    Case, Count, DecimalField, ExpressionWrapper, F, Q, Sum, Value, When,
 )
 from django.db.models.functions import Coalesce, Round
 
-from apps.cashbook import natures
-from apps.cashbook.services import primary_sum
 from apps.cashbook.soldes import debut_du_jour
 
 #: Toute vente émise : réglée, réglée en partie, ou à crédit sans acompte.
@@ -367,175 +344,17 @@ def brut(chiffres: dict, retours: Retours) -> dict:
     }
 
 
-# ─────────────────────────────────────────────────────────────── les charges
-
-#: Le groupe « hors bénéfice » de chaque sortie sans catégorie. Un paiement
-#: fournisseur est un achat de marchandises ; un remboursement client est déjà
-#: compté dans les retours ; le reste n'est pas classé.
-GROUPE_SANS_CATEGORIE = {
-    'purchase': natures.ACHAT_MARCHANDISES,
-    'sale_return': 'retours',
-    'fund_out': natures.RETRAIT_PROPRIETAIRE,
-}
-NON_CLASSEES = 'non_classees'
-LIBELLES_GROUPES = OrderedDict([
-    (natures.ACHAT_MARCHANDISES, 'Achats de marchandises'),
-    (natures.RETRAIT_PROPRIETAIRE, 'Retraits du propriétaire'),
-    (natures.EQUIPEMENT, 'Équipement'),
-    ('retours', 'Remboursements clients (déjà comptés dans les retours)'),
-    (NON_CLASSEES, 'Sorties non classées'),
-])
-
+# ─────────────────────────────────────────────────────────────── la caisse
 
 def depot_derive_expr() -> Coalesce:
     """
-    L'entrepôt d'une sortie : le sien, sinon celui de sa pièce, sinon du tiroir.
+    L'entrepôt d'un mouvement de caisse : le sien, sinon celui de sa pièce.
 
-    C'est la règle du rapport par entrepôt. ⚠ Jamais un OU des chemins pour
-    FILTRER : une dépense de A payée depuis le tiroir de B passerait le filtre
-    A ET le filtre B, et la même charge compterait dans deux entrepôts. C'est
-    une ATTRIBUTION, donc une cascade - voir `apps/cashbook/entrepot.py`.
+    Sert aux colonnes de CAISSE du rapport par entrepôt. ⚠ Jamais un OU des
+    chemins pour FILTRER : une dépense de A payée depuis le tiroir de B
+    passerait le filtre A ET le filtre B. C'est une ATTRIBUTION, donc une
+    cascade - voir `apps/cashbook/entrepot.py`.
     """
     from apps.cashbook.entrepot import expression_entrepot
 
     return expression_entrepot()
-
-
-def sorties_de_la_fenetre(mouvements, debut: date, fin: date):
-    """Les sorties non annulées de la fenêtre, hors monnaie rendue."""
-    return mouvements.filter(
-        direction='out',
-        is_cancelled=False,
-        movement_date__gte=debut_du_jour(debut),
-        movement_date__lt=debut_du_jour(date.fromordinal(fin.toordinal() + 1)),
-    ).exclude(movement_type='change')
-
-
-def _classees(sorties):
-    """Une rangée par (catégorie, nature, type) : des IDENTIFIANTS, jamais des noms."""
-    return sorties.order_by().annotate(
-        _categorie=Coalesce(
-            'expense__category_id', 'expense_category_id', output_field=UUIDField(),
-        ),
-        _nature=Coalesce(
-            'expense__category__nature', 'expense_category__nature',
-            output_field=CharField(),
-        ),
-    ).values('_categorie', '_nature', 'movement_type').annotate(
-        total=primary_sum('amount'),
-        nombre=Count('id'),
-    )
-
-
-def charges(sorties) -> dict:
-    """
-    Les charges (ce qui réduit le net) et ce qui n'en est pas (« hors bénéfice »).
-
-    `sorties` vient de `sorties_de_la_fenetre`, déjà borné au périmètre.
-    """
-    from apps.cashbook.models import ExpenseCategory
-
-    rangees = list(_classees(sorties))
-    noms = dict(
-        ExpenseCategory.objects.filter(
-            id__in={r['_categorie'] for r in rangees if r['_categorie']}
-        ).values_list('id', 'name')
-    )
-
-    par_categorie = {}
-    hors = {cle: {'amount': ZERO, 'count': 0} for cle in LIBELLES_GROUPES}
-    for r in rangees:
-        montant = Decimal(r['total'] or 0)
-        nombre = r['nombre'] or 0
-        if r['_categorie']:
-            nature = r['_nature'] or natures.CHARGE
-            if nature == natures.CHARGE:
-                ligne = par_categorie.setdefault(r['_categorie'], {
-                    'category_id': str(r['_categorie']),
-                    'name': noms.get(r['_categorie'], 'Catégorie supprimée'),
-                    'amount': ZERO, 'count': 0,
-                })
-                ligne['amount'] += montant
-                ligne['count'] += nombre
-                continue
-            groupe = nature
-        else:
-            groupe = GROUPE_SANS_CATEGORIE.get(r['movement_type'], NON_CLASSEES)
-        hors[groupe]['amount'] += montant
-        hors[groupe]['count'] += nombre
-
-    lignes = []
-    for ligne in par_categorie.values():
-        ligne['amount'] = sou(ligne['amount'])
-        lignes.append(ligne)
-    lignes.sort(key=lambda l: (-l['amount'], l['name'].lower()))
-
-    hors_benefice = [
-        {'key': cle, 'label': libelle, 'amount': sou(hors[cle]['amount']), 'count': hors[cle]['count']}
-        for cle, libelle in LIBELLES_GROUPES.items()
-        if hors[cle]['count']
-    ]
-    return {
-        'total': sum((l['amount'] for l in lignes), ZERO),
-        'nombre': sum((l['count'] for l in lignes), 0),
-        'par_categorie': lignes,
-        'hors_benefice': hors_benefice,
-    }
-
-
-def charges_par_entrepot(sorties) -> dict:
-    """`{entrepôt dérivé (ou None) : (total, nombre)}` des seules charges."""
-    rangees = sorties.order_by().annotate(
-        _nature=Coalesce(
-            'expense__category__nature', 'expense_category__nature',
-            output_field=CharField(),
-        ),
-        _depot=depot_derive_expr(),
-    ).filter(_nature=natures.CHARGE).values('_depot').annotate(
-        total=primary_sum('amount'), nombre=Count('id'),
-    )
-    return {r['_depot']: (sou(r['total']), r['nombre'] or 0) for r in rangees}
-
-
-def filtrer_sur_entrepot(sorties, entrepot_id):
-    """Les sorties d'UN entrepôt, par l'entrepôt dérivé."""
-    return sorties.annotate(_depot_filtre=depot_derive_expr()).filter(_depot_filtre=entrepot_id)
-
-
-def borner_au_depot_derive(mouvements, entrepots):
-    """
-    Les mouvements dont l'entrepôt DÉRIVÉ est l'un de `entrepots`.
-
-    ┌──────────────────────────────────────────────────────────────────────────┐
-    │ LE PÉRIMÈTRE DE CAISSE EST UN OU, LE BÉNÉFICE RANGE PAR LE DÉRIVÉ.      │
-    │                                                                          │
-    │ Une dépense de A payée au tiroir de B passe le périmètre d'un gérant de  │
-    │ B (elle est sortie de son tiroir) mais elle DÉRIVE en A : c'est une      │
-    │ charge de A. Sans cette borne, elle entrait dans le bénéfice net de B et │
-    │ tombait dans « Sans entrepôt » de son rapport par entrepôt, où l'on lit  │
-    │ les seules opérations d'établissement.                                   │
-    └──────────────────────────────────────────────────────────────────────────┘
-
-    ⚠ Un mouvement rattaché à rien dérive en NULL et sort aussi : seul un
-    lecteur NON borné voit les charges d'établissement, et on n'appelle pas
-    cette fonction pour lui. Le livre de caisse de B, lui, garde la sortie :
-    c'est son tiroir.
-    """
-    return mouvements.annotate(_depot_lu=depot_derive_expr()).filter(_depot_lu__in=entrepots)
-
-
-# ─────────────────────────────────────────────────────────────── le net
-
-NET_POUR_UN_VENDEUR = (
-    "Le bénéfice net ne se calcule pas pour un vendeur : les charges "
-    "appartiennent à l'établissement, pas à une personne."
-)
-NET_SUR_SES_VENTES = (
-    "Vous ne voyez que vos propres ventes : le bénéfice net, qui retire les "
-    "charges de l'établissement, ne se calcule pas sur elles."
-)
-
-
-def net(brut_: Decimal, total_charges: Decimal, ca_net: Decimal) -> dict:
-    benefice = brut_ - total_charges
-    return {'net': benefice, 'marge_nette': marge(benefice, ca_net)}

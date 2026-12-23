@@ -1,6 +1,5 @@
 """
-Tests : visibilité par rôle (cashbook) + caisse nette par session +
-permissions caissier + reset password admin + rapport par utilisateur.
+Tests : visibilité par rôle (cashbook) + permissions caissier + reset password admin + rapport par utilisateur.
 
 Règle de visibilité (données financières/opérationnelles) :
 - owner → tout ; caissier → ses propres enregistrements ; gérant/magasinier →
@@ -15,9 +14,7 @@ from rest_framework.test import APITestCase
 from apps.cashbook.models import Expense, ExpenseCategory, CashMovement
 from apps.inventory.models import Warehouse
 from apps.organizations.models import OrganizationMembership
-from apps.sales.models import RegisterSession
-
-from apps.sales.tests._helpers import make_org_with_users, make_cash_payment_method
+from apps.sales.tests._helpers import make_org_with_users
 
 
 def _make_expense(org, category, creator, warehouse, ref):
@@ -100,57 +97,6 @@ class CashMovementVisibilityTests(APITestCase):
 
     def test_cashier_sees_only_own(self):
         self.assertEqual(self._list_ids(self.cashier_a), {str(self.m_a.id)})
-
-
-class NetCashCloseTests(APITestCase):
-    def setUp(self):
-        ctx = make_org_with_users()
-        self.__dict__.update(ctx)
-        self.cash_pm = make_cash_payment_method(self.org)
-
-    def _open_session(self):
-        return RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('50.00'),
-            status='open',
-        )
-
-    def _cash_out(self, session, amount, pm, ref):
-        return CashMovement.objects.create(
-            organization=self.org, reference=ref, direction='out',
-            movement_type='expense', amount=Decimal(amount),
-            description='dépense', movement_date=timezone.now(),
-            session=session, payment_method=pm, created_by=self.cashier_a,
-        )
-
-    def _close(self):
-        self.client.force_authenticate(user=self.cashier_a)
-        session = RegisterSession.objects.filter(register=self.register, status='open').first()
-        return self.client.post(
-            f'/api/v1/register-sessions/{session.id}/close/',
-            {}, format='json', HTTP_X_ORGANIZATION_ID=str(self.org.id),
-        )
-
-    def test_cash_expense_deducted_from_expected_balance(self):
-        session = self._open_session()
-        self._cash_out(session, '30.00', self.cash_pm, 'CM-CASH')
-        resp = self._close()
-        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
-        # 50 (ouverture) − 30 (dépense espèces) = 20
-        self.assertEqual(Decimal(resp.data['expected_balance']), Decimal('20.00'))
-
-    def test_non_cash_expense_not_deducted(self):
-        from apps.sales.models import PaymentMethod
-        mobile = PaymentMethod.objects.create(
-            organization=self.org, name='Mobile', code='MM',
-            method_type='mobile_money', is_active=True,
-        )
-        session = self._open_session()
-        self._cash_out(session, '40.00', mobile, 'CM-MM')
-        resp = self._close()
-        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
-        # Dépense mobile money : ne touche pas le tiroir → reste 50.
-        self.assertEqual(Decimal(resp.data['expected_balance']), Decimal('50.00'))
 
 
 class CashierPermissionsTests(APITestCase):

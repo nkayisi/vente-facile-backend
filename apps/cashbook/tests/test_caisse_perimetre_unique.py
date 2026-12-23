@@ -25,7 +25,6 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.cashbook.models import CashMovement
-from apps.sales.models import RegisterSession
 from apps.sales.tests._helpers import make_org_with_users
 
 
@@ -34,26 +33,22 @@ class UnSeulTiroirTests(APITestCase):
         self.d = make_org_with_users()
         self.org = self.d['org']
 
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.d['register'],
-            opened_by=self.d['manager'], status='open',
-            opening_balance=Decimal('0'),
-        )
-        # RATTACHÉ : un apport saisi au comptoir, dans le dépôt du gérant.
-        self._mvt('MVT-RATTACHE', '500.00', session=self.session)
-        # NON RATTACHÉ : ni vente, ni dépense, ni session. C'est le cas que les
+        # RATTACHÉ : un apport saisi dans le dépôt du gérant (la colonne
+        # `warehouse`, posée à la saisie depuis que la caisse a disparu).
+        self._mvt('MVT-RATTACHE', '500.00', warehouse=self.d['warehouse'])
+        # NON RATTACHÉ : ni vente, ni dépense, ni dépôt. C'est le cas que les
         # deux surfaces traitaient différemment - une opération d'établissement.
-        self._mvt('MVT-ORPHELIN', '9000.00', session=None)
+        self._mvt('MVT-ORPHELIN', '9000.00', warehouse=None)
 
         self.client.force_authenticate(user=self.d['manager'])
         self.client.credentials(HTTP_X_ORGANIZATION_ID=str(self.org.id))
 
-    def _mvt(self, ref, montant, session):
+    def _mvt(self, ref, montant, warehouse):
         return CashMovement.objects.create(
             organization=self.org, movement_type='other_in', direction='in',
             amount=Decimal(montant), currency='CDF', reference=ref,
             movement_date=timezone.now(), created_by=self.d['manager'],
-            session=session,
+            warehouse=warehouse,
         )
 
     def _livre(self):

@@ -36,7 +36,6 @@ DISPARUS = {
 }
 EXIGENT_NATURE = {
     'filter_queryset_by_warehouse_ids',
-    'filter_queryset_by_related_warehouse',
     'filter_stock_transfer_queryset',
     'filter_product_queryset',
     'filter_cash_movement_queryset',

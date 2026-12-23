@@ -20,7 +20,7 @@ from rest_framework.test import APITestCase
 from apps.contacts.models import Customer
 from apps.inventory.models import Stock
 from apps.products.models import Product
-from apps.sales.models import Payment, RegisterSession, Sale, SaleReturn, SaleReturnItem
+from apps.sales.models import Payment, Sale, SaleReturn
 from apps.settings.models import (
     Currency, CustomerLoyalty, LoyaltyProgram, LoyaltyTransaction, OrganizationCurrency,
 )
@@ -34,11 +34,6 @@ class _LoyaltyBaseTest(APITestCase):
         ctx = make_org_with_users()
         self.__dict__.update(ctx)
         self.payment_method = make_cash_payment_method(self.org)
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'),
-            status='open',
-        )
         self.product = Product.objects.create(
             organization=self.org, name='Produit', sku='P1',
             selling_price=Decimal('2000.00'), cost_price=Decimal('1500.00'),
@@ -79,7 +74,6 @@ class _LoyaltyBaseTest(APITestCase):
     def _create_sale(self, *, sale_type='credit', unit_price='2000.00', payments=None):
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': sale_type,
             'is_pos': True,
@@ -187,7 +181,6 @@ class SecondaryCurrencyAccumulationTests(_MultiCurrencyLoyaltyTest):
         """
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,
@@ -541,7 +534,6 @@ class ReceiptExposureTests(_LoyaltyBaseTest):
 
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,
@@ -586,7 +578,6 @@ class ReceiptExposureTests(_LoyaltyBaseTest):
 
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'credit',
             'is_pos': True,
@@ -678,7 +669,6 @@ class TenderCurrencyIndependenceTests(_MultiCurrencyLoyaltyTest):
     def _sell(self, *, unit_price, payments, currency=None, change_currency=None):
         self.client.force_authenticate(user=self.cashier_a)
         payload = {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,
@@ -756,7 +746,6 @@ class TenderCurrencyIndependenceTests(_MultiCurrencyLoyaltyTest):
         """
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'credit',
             'is_pos': True,
@@ -828,7 +817,6 @@ class RedemptionCurrencyTests(_MultiCurrencyLoyaltyTest):
 
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,
@@ -881,7 +869,6 @@ class RedemptionCeilingTests(_LoyaltyBaseTest):
         """Facture 2 000, plafond 50 % : au plus 1 000 de remise fidélité."""
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'credit',
             'is_pos': True,
@@ -917,7 +904,6 @@ class RedemptionCeilingTests(_LoyaltyBaseTest):
 
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'credit',
             'is_pos': True,
@@ -990,7 +976,6 @@ class RedemptionCeilingTests(_LoyaltyBaseTest):
         """
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'credit',
             'is_pos': True,
@@ -1070,7 +1055,6 @@ class SecondaryCurrencyCeilingTests(_MultiCurrencyLoyaltyTest):
 
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'credit',
             'is_pos': True,
@@ -1107,7 +1091,6 @@ class DegenerateExchangeRateTests(_MultiCurrencyLoyaltyTest):
     def test_taux_nul_retombe_sur_le_taux_de_l_organisation(self):
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'credit',
             'is_pos': True,
@@ -1171,7 +1154,6 @@ class FractionalCreditTests(_MultiCurrencyLoyaltyTest):
     def _sell(self, unit_price):
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,
@@ -1233,7 +1215,6 @@ class FractionalCreditTests(_MultiCurrencyLoyaltyTest):
 
         self.client.force_authenticate(user=self.cashier_a)
         resp = self.client.post('/api/v1/sales/', {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,

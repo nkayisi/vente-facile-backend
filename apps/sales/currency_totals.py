@@ -4,10 +4,10 @@ Ventiler les totaux d'une vente par devise, et les ramener en devise de facture.
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ CE DÉPÔT EST DÉJÀ MULTI-DEVISE PARTOUT, SAUF SUR UNE VENTE.                  │
 │                                                                              │
-│ La dette client (`CustomerBalance`), le tiroir                               │
-│ (`RegisterSessionCurrencyBalance`), le livre de caisse, la balance âgée et   │
-│ le Z de caisse ventilent tous. Une vente, elle, portait une devise unique et │
-│ huit montants scalaires - c'était le dernier grain mono-devise du produit.   │
+│ La dette client (`CustomerBalance`), le livre de caisse, la balance âgée et  │
+│ le comptage de caisse ventilent tous. Une vente, elle, portait une devise    │
+│ unique et huit montants scalaires - c'était le dernier grain mono-devise du  │
+│ produit.                                                                     │
 │                                                                              │
 │ Ce module ne change pas ce grain : il l'AUGMENTE. Les scalaires de `Sale`    │
 │ restent la somme convertie en devise de facture, et c'est ce qui permet aux  │

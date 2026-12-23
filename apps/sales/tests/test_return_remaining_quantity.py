@@ -23,7 +23,7 @@ from rest_framework.test import APITestCase
 from apps.contacts.models import Customer
 from apps.inventory.models import Stock
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale, SaleReturn
+from apps.sales.models import Sale, SaleReturn
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 
 RETOURS = '/api/v1/sale-returns/'
@@ -47,14 +47,6 @@ class QuantiteRestanteTests(APITestCase):
             organization=self.org, name='Client', code='C1', phone='09',
             credit_limit=Decimal('0'),
         )
-        # ⚠ La session est celle du GÉRANT, qui vend ici : on ne vend que dans
-        #   sa propre session, quel que soit le rôle. Elle était ouverte par le
-        #   propriétaire, ce qui ne passait que par l'exception du gérant,
-        #   retirée le 2026-11-14.
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.manager,
-            opening_balance=Decimal('0'), status='open',
-        )
         # `sale_returns.create` est porté par le gérant : c'est le rôle le plus
         # faible qui puisse enregistrer un retour.
         self.client.force_authenticate(user=self.manager)
@@ -68,7 +60,6 @@ class QuantiteRestanteTests(APITestCase):
         reponse = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id),
                 'warehouse': str(self.warehouse.id),
                 'sale_type': 'credit',
                 'is_pos': True,

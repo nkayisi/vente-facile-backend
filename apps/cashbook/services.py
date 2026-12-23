@@ -143,7 +143,7 @@ def _movement(organization, *, direction, movement_type, amount, description,
 
     ``currency`` défaut = devise principale de l'org ; ``exchange_rate`` défaut = 1.
     ``links`` : champs FK optionnels (sale, expense, customer, supplier,
-    purchase_order, session, notes, income_category, expense_category,
+    purchase_order, notes, income_category, expense_category,
     payment_method, movement_date).
     """
     from .models import CashMovement
@@ -175,10 +175,11 @@ def _movement(organization, *, direction, movement_type, amount, description,
     # │ sort du livre de caisse de son gérant sans que rien ne le dise.      │
     # │ L'appelant qui le SAIT le passe (une saisie manuelle, une dépense    │
     # │ payée) ; les autres le laissent dériver de la pièce qu'ils           │
-    # │ rattachent déjà. Voir `apps/cashbook/entrepot.py`.                   │
+    # │ rattachent déjà, à défaut le dépôt par défaut de leur AUTEUR. Voir   │
+    # │ `apps/cashbook/entrepot.py`.                                         │
     # └──────────────────────────────────────────────────────────────────────┘
     from .entrepot import entrepot_a_la_saisie
-    links['warehouse'] = entrepot_a_la_saisie(links)
+    links['warehouse'] = entrepot_a_la_saisie(links, organization, user)
 
     return CashMovement.objects.create(
         organization=organization,
@@ -192,24 +193,6 @@ def _movement(organization, *, direction, movement_type, amount, description,
         balance_after=new_balance,
         created_by=user,
         **links,
-    )
-
-
-def get_open_session_for_user(organization, user):
-    """Session de caisse actuellement ouverte par ``user`` (ou ``None``).
-
-    Sert à rattacher un mouvement de caisse saisi au comptoir (dépense, apport,
-    retrait) à la session en cours, pour le calcul de la caisse nette.
-    """
-    if not user or not getattr(user, 'is_authenticated', False):
-        return None
-    from apps.sales.models import RegisterSession
-    return (
-        RegisterSession.objects.filter(
-            organization=organization, opened_by=user, status='open'
-        )
-        .order_by('-opened_at')
-        .first()
     )
 
 
@@ -230,7 +213,6 @@ def record_sale_payment_income(organization, sale, payment, user):
         currency=payment.currency,
         description=f"Vente {sale.reference}",
         sale=sale,
-        session=getattr(sale, 'session', None),
         customer=sale.customer,
         payment_method=payment.payment_method,
         user=user,
@@ -248,7 +230,6 @@ def record_debt_collection_payment(organization, sale, payment, customer, user):
         currency=payment.currency,
         description=f"Recouvrement dette - Vente {sale.reference}",
         sale=sale,
-        session=getattr(sale, 'session', None),
         customer=customer,
         payment_method=payment.payment_method,
         user=user,
@@ -268,7 +249,6 @@ def record_change(organization, sale, amount, change_currency, user, exchange_ra
         exchange_rate=exchange_rate,
         description=f"Monnaie rendue - Vente {sale.reference}",
         sale=sale,
-        session=getattr(sale, 'session', None),
         customer=sale.customer,
         user=user,
     )
@@ -288,7 +268,6 @@ def record_sale_cancellation(organization, sale, amount, user, currency=None, ex
         exchange_rate=exchange_rate,
         description=f"Annulation vente {sale.reference}",
         sale=sale,
-        session=getattr(sale, 'session', None),
         customer=sale.customer,
         user=user,
     )
@@ -400,8 +379,8 @@ def record_purchase_payment(organization, purchase_order, amount, supplier, user
 # │ Les deux handlers de synchronisation appelaient `serializer.save()` en   │
 # │ direct, et ne rejouaient donc RIEN de ce que la vue posait :             │
 # │ l'organisation (une FK non nulle : l'insertion échouait), la référence,  │
-# │ la devise résolue avec son taux, le solde du tiroir par devise, la       │
-# │ session ouverte, l'auteur. Mesuré : toute dépense et tout mouvement      │
+# │ la devise résolue avec son taux, le solde du tiroir par devise,          │
+# │ l'auteur. Mesuré : toute dépense et tout mouvement                       │
 # │ saisis sur un terminal partaient en quarantaine.                         │
 # │                                                                          │
 # │ La parité ne se surveille pas, elle se construit : le corps descend ici, │
@@ -486,10 +465,9 @@ def create_manual_cash_movement(serializer, *, organization, user, **extra):
     distinctes ; reprendre le dernier solde toutes devises confondues ferait
     d'un apport de cent dollars une correction du solde en francs.
 
-    **La session est résolue côté serveur**, jamais prise dans le payload : elle
-    rattache le mouvement à une caisse, donc à un entrepôt, donc au périmètre de
-    visibilité des magasiniers. Un client qui la choisirait pourrait désigner
-    celle d'un autre.
+    **L'entrepôt est celui du membre**, jamais pris dans le payload : il décide
+    du périmètre de visibilité des magasiniers, et un client qui le choisirait
+    pourrait viser le dépôt d'un autre.
     """
     devise, taux = resolve_currency_rate(
         organization,
@@ -499,16 +477,11 @@ def create_manual_cash_movement(serializer, *, organization, user, **extra):
     montant = serializer.validated_data['amount']
     sens = serializer.validated_data['direction']
     precedent = _get_last_balance(organization, devise)
-    session = get_open_session_for_user(organization, user)
 
-    # ⚠ L'ENTREPÔT DIT CE QUE LA CASCADE DISAIT, ET RIEN DE PLUS.
-    #   Celui du tiroir d'abord : c'est par la session que cette saisie
-    #   trouvait son dépôt, et poser autre chose la ferait paraître dans le
-    #   livre d'un second gérant. Le défaut du membre n'est le recours que
-    #   lorsque rien ne la rattache - c'est-à-dire, bientôt, toujours.
-    from .entrepot import entrepot_a_la_saisie, entrepot_par_defaut
-    depot = (entrepot_a_la_saisie({'session': session})
-             or entrepot_par_defaut(organization, user))
+    # ⚠ L'ENTREPÔT NE SE DEVINE PAS : le principal parmi ceux où le membre peut
+    #   AGIR, sinon l'unique, sinon rien (une opération d'établissement).
+    from .entrepot import entrepot_par_defaut
+    depot = entrepot_par_defaut(organization, user)
 
     return serializer.save(
         organization=organization,
@@ -516,7 +489,6 @@ def create_manual_cash_movement(serializer, *, organization, user, **extra):
         currency=devise,
         exchange_rate=taux,
         balance_after=precedent + montant if sens == 'in' else precedent - montant,
-        session=session,
         warehouse=depot,
         created_by=user,
         **extra,
@@ -608,28 +580,11 @@ def _exiger_pas_sa_propre_depense(expense, user, droits, geste):
         )
 
 
-def _est_en_especes(methode):
-    """
-    Une dépense sans moyen de paiement sort des ESPÈCES du tiroir.
-
-    C'était déjà le cas : sa sortie de caisse a toujours été un mouvement
-    sans moyen. Lire « absent » comme « hors caisse » ferait sortir l'argent
-    du tiroir sans qu'aucun Z ne le compte.
-    """
-    from apps.sales.models import PaymentMethod
-
-    return methode is None or methode.method_type == PaymentMethod.MethodType.CASH
-
-
-def create_cash_movement_for_expense(expense, *, user=None, session=None):
+def create_cash_movement_for_expense(expense, *, user=None):
     """
     La sortie de caisse d'une dépense approuvée ou payée.
 
-    ⚠ La SESSION est résolue par l'appelant et passée ici, jamais devinée : au
-    back-office c'est celle du caissier au comptoir (`request.user`), et depuis
-    le journal celle de l'utilisateur du terminal. La deviner depuis
-    `expense.created_by` rattacherait la sortie à la caisse de l'auteur de la
-    dépense, qui peut être un gérant sans tiroir.
+    ⚠ L'ENTREPÔT vient de la dépense, par `_movement`.
 
     La sortie hérite de la DEVISE de la dépense : `_movement` calcule
     `balance_after` par devise, et convertir ici ferait sortir du tiroir des
@@ -645,13 +600,8 @@ def create_cash_movement_for_expense(expense, *, user=None, session=None):
         description=f"Dépense: {expense.description}",
         payment_method=expense.payment_method,
         expense=expense,
-        session=session,
         user=user or expense.created_by,
     )
-
-
-def _session_pour(organization, user):
-    return get_open_session_for_user(organization, user) if user else None
 
 
 def submit_expense(expense, user=None):
@@ -686,13 +636,12 @@ def approve_expense(expense, user, *, droits):
     Approuve une dépense. L'argent ne sort PAS ici, il sort au PAIEMENT.
 
     ┌──────────────────────────────────────────────────────────────────────┐
-    │ LA SORTIE ÉTAIT FAITE À L'APPROBATION, RATTACHÉE À L'APPROBATEUR.     │
+    │ LA SORTIE ÉTAIT FAITE À L'APPROBATION, ATTRIBUÉE À L'APPROBATEUR.     │
     │                                                                      │
-    │ Le propriétaire approuve sans tiroir ouvert : la sortie partait sans │
-    │ session, et quand le caissier payait ensuite, rien ne sortait de SON │
-    │ tiroir. Son Z annonçait un excédent égal à la dépense. Elle sort     │
-    │ désormais quand les billets quittent la caisse, et de la caisse de   │
-    │ celui qui les remet.                                                 │
+    │ Le propriétaire approuve depuis son bureau : la sortie lui était     │
+    │ attribuée, et quand le caissier payait ensuite, rien ne sortait de   │
+    │ SON tiroir. Elle sort désormais quand les billets quittent la caisse, │
+    │ et au nom de celui qui les remet.                                    │
     └──────────────────────────────────────────────────────────────────────┘
     """
     if expense.status != 'pending':
@@ -763,13 +712,13 @@ def pay_expense(
       hors propriétaire. C'est le raccourci des petites dépenses.
 
     ┌──────────────────────────────────────────────────────────────────────┐
-    │ EN ESPÈCES, IL FAUT UNE CAISSE OUVERTE, POUR TOUT LE MONDE.          │
+    │ PAYER NE DEMANDE AUCUNE CAISSE OUVERTE.                              │
     │                                                                      │
-    │ Les billets quittent un tiroir : la sortie est rattachée à la        │
-    │ session de celui qui paie, et figure dans SON Z. Sans caisse         │
-    │ ouverte elle ne figurerait dans aucun, et le comptage du soir ne     │
-    │ l'expliquerait pas. Un mobile money ou un virement ne touche à aucun │
-    │ tiroir : sa sortie n'a pas de session.                               │
+    │ La sortie est écrite au nom de celui qui paie, dans l'entrepôt de    │
+    │ la dépense : c'est ce qui la fait figurer dans SON comptage de       │
+    │ caisse, filtré sur ses mouvements. Une dépense créée sans entrepôt   │
+    │ n'y figure que si le payeur a un dépôt par défaut (voir              │
+    │ `entrepot_a_la_saisie`).                                             │
     └──────────────────────────────────────────────────────────────────────┘
 
     ⚠ Le mouvement n'est créé QUE s'il n'en existe aucun de vivant : une
@@ -818,25 +767,7 @@ def pay_expense(
         champs.append('payment_reference')
 
     if not expense.cash_movements.filter(is_cancelled=False).exists():
-        # ┌──────────────────────────────────────────────────────────────────┐
-        # │ PAYER EN ESPÈCES NE DEMANDE PLUS DE CAISSE OUVERTE.                  │
-        # │                                                                     │
-        # │ Le refus `caisse_fermee` renvoyait le payeur ouvrir un comptoir      │
-        # │ avant de sortir un billet de son tiroir. L'argent sort désormais du  │
-        # │ depôt de la dépense, que `_movement` pose depuis la pièce.           │
-        # │                                                                     │
-        # │ ⚠ LE RATTACHEMENT RESTE, ET SEUL LE REFUS PART. Un terminal resté    │
-        # │   sur l'ancienne version tire son Z des mouvements rattachés à sa     │
-        # │   session (`attendu_par_devise`) : cesser de les rattacher ferait    │
-        # │   annoncer à son tiroir un EXCÉDENT du montant de chaque dépense      │
-        # │   payée - un document comptable faux, imprimé et remis. C'est le     │
-        # │   même raisonnement que la pose conditionnelle de la session sur     │
-        # │   une vente, et il tombe avec la colonne, quand le parc est passé.   │
-        # └──────────────────────────────────────────────────────────────────┘
-        session = None
-        if _est_en_especes(expense.payment_method):
-            session = _session_pour(expense.organization, user)
-        create_cash_movement_for_expense(expense, user=user, session=session)
+        create_cash_movement_for_expense(expense, user=user)
 
     expense.status = 'paid'
     # Le jour de l'ACTE, pas celui du rejeu : une dépense payée hors ligne et

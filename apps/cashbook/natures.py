@@ -1,8 +1,19 @@
 """
-La NATURE d'une catégorie de dépense : ce qui décide si elle réduit le bénéfice.
+La NATURE d'une catégorie de dépense.
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ SEULE UNE CHARGE RÉDUIT LE BÉNÉFICE NET.                                     │
+│ ⚠ DEPUIS LE 2026-12-20, LA NATURE NE DÉCIDE PLUS DE RIEN.                    │
+│                                                                              │
+│ Il n'existe plus de bénéfice net : aucune dépense, de quelque nature qu'elle │
+│ soit, ne réduit le bénéfice (`apps/reports/benefice.py`). Le champ et ce     │
+│ module restent en base, dormants : les retirer est un lot à part (client     │
+│ d'abord, serveur ensuite, car le terminal tire cette colonne).               │
+│                                                                              │
+│ Ce qui suit décrit l'ancienne règle, gardée pour l'historique.               │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ (ANCIENNE RÈGLE) SEULE UNE CHARGE RÉDUISAIT LE BÉNÉFICE NET.                 │
 │                                                                              │
 │ Toute dépense payée était retirée du bénéfice net, quelle que soit sa        │
 │ catégorie. Or les marchands saisissent en dépense :                          │

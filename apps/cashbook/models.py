@@ -64,8 +64,8 @@ class ExpenseCategory(TenantModel):
     color = models.CharField(max_length=7, default='#6B7280')
     icon = models.CharField(max_length=50, blank=True)
     is_active = models.BooleanField(default=True)
-    # La nature décide si une sortie de cette catégorie réduit le bénéfice net :
-    # seule une CHARGE le fait. Voir `apps/cashbook/natures.py`.
+    # DORMANTE (2026-12-20) : la nature ne décide plus de rien, aucune dépense ne
+    # réduit le bénéfice. Voir `apps/cashbook/natures.py`.
     nature = models.CharField(
         max_length=20,
         choices=natures.CHOIX,
@@ -406,27 +406,15 @@ class CashMovement(TenantModel):
         related_name='cash_movements'
     )
 
-    # Session de caisse rattachée (apports/retraits/dépenses saisis pendant
-    # une session ouverte). Permet de calculer la caisse nette d'une session
-    # (ouverture + entrées espèces − sorties espèces) et de scoper les
-    # mouvements manuels par l'entrepôt de la caisse.
-    session = models.ForeignKey(
-        'sales.RegisterSession',
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='cash_movements'
-    )
-
     # ┌──────────────────────────────────────────────────────────────────────┐
     # │ L'ENTREPÔT EST UNE DONNÉE, PLUS UNE DÉRIVATION.                      │
     # │                                                                      │
     # │ Il se lisait par trois jointures - la vente, la dépense, la session  │
     # │ et son comptoir - et c'est par la SESSION qu'un apport ou un retrait │
-    # │ saisi au comptoir trouvait son dépôt. La caisse disparaissant, ce    │
-    # │ chemin-là disparaît avec elle : sans colonne, le livre de caisse     │
-    # │ cesserait d'être cloisonné, ce que le retrait des caisses ne doit    │
-    # │ en aucun cas coûter.                                                 │
+    # │ saisi au comptoir trouvait son dépôt. La caisse a disparu, et ce     │
+    # │ chemin-là avec elle : sans colonne, le livre de caisse cesserait     │
+    # │ d'être cloisonné, ce que le retrait des caisses ne devait en aucun   │
+    # │ cas coûter.                                                          │
     # │                                                                      │
     # │ Il reste NULLABLE : un apport sans tiroir est une opération          │
     # │ d'établissement, au même titre qu'un loyer, et il appartient au      │
@@ -618,8 +606,7 @@ class CashCountCurrency(TenantModel):
     """
     Une devise d'un comptage : l'attendu, le compté, l'écart.
 
-    Le moule de ``RegisterSessionCurrencyBalance``, moins le fonds d'ouverture
-    qui n'existe plus : l'attendu d'un comptage est le solde des mouvements de
+    Une ligne par devise, sans fonds d'ouverture : l'attendu d'un comptage est le solde des mouvements de
     son auteur depuis toujours, pas depuis une ouverture.
 
     ⚠ JAMAIS DE TOTAL INTER-DEVISES. En RDC le tiroir contient physiquement

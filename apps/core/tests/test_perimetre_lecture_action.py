@@ -10,8 +10,6 @@ Lire et agir ne relèvent pas du même périmètre.
 │   AGIR chez soi. Une pièce seulement lisible répond `consultation_seule`.   │
 │ - « Voir tout » (`sales.view_all`) : le travail des collègues, DANS SES     │
 │   entrepôts, jamais au-delà.                                                 │
-│ - Une session de caisse se clôture par tout membre de l'entrepôt, mais on   │
-│   ne VEND que dans la sienne, et une personne n'en a qu'une d'ouverte.      │
 │ - Un transfert part de SES entrepôts vers n'importe quel entrepôt actif ;   │
 │   la source approuve et expédie, la destination reçoit.                     │
 └──────────────────────────────────────────────────────────────────────────────┘
@@ -23,7 +21,6 @@ sans rien exécuter de ce qu'il prétend couvrir.
 from datetime import date
 from decimal import Decimal
 
-from django.db import IntegrityError, transaction
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -31,7 +28,7 @@ from apps.cashbook.models import Expense, ExpenseCategory
 from apps.inventory.models import StockTransfer, StockTransferItem, Warehouse
 from apps.organizations.models import OrganizationMembership
 from apps.products.models import Product
-from apps.sales.models import Quotation, Register, RegisterSession, Sale
+from apps.sales.models import Quotation, Sale
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users, make_user
 from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
@@ -52,14 +49,6 @@ class _Perimetre(ArticlesDisponiblesPartout, APITestCase):
         self.depot_a = self.warehouse
         self.depot_b = Warehouse.objects.create(
             organization=self.org, branch=self.branch, name='Boutique B', code='WH-B',
-        )
-        self.caisse_b = Register.objects.create(
-            organization=self.org, branch=self.branch, warehouse=self.depot_b,
-            name='Caisse B', code='CB',
-        )
-        self.caisse_a2 = Register.objects.create(
-            organization=self.org, branch=self.branch, warehouse=self.depot_a,
-            name='Caisse A2', code='CA2',
         )
         self.payment_method = make_cash_payment_method(self.org)
 
@@ -215,14 +204,6 @@ class ConsultationSeuleTests(_Perimetre):
         )
         self.assertEqual(reponse.status_code, status.HTTP_200_OK, reponse.data)
 
-    def test_il_n_ouvre_pas_de_caisse_dans_l_autre_boutique(self):
-        self.client.force_authenticate(user=self.consulte_tout)
-        reponse = self.client.post(
-            '/api/v1/register-sessions/open/', {'register': str(self.caisse_b.id)},
-            format='json', **self._h(),
-        )
-        self.assertEqual(reponse.status_code, status.HTTP_404_NOT_FOUND, reponse.data)
-
 
 class DepensesParAuteurTests(_Perimetre):
 
@@ -270,117 +251,6 @@ class DevisParEntrepotTests(_Perimetre):
         self.assertEqual(
             self._references(self.manager, '/api/v1/quotations/'), {'DEV-A', 'DEV-0'},
         )
-
-
-class SessionDeCaisseTests(_Perimetre):
-
-    def _vendre(self, caisse):
-        produit = Product.objects.create(
-            organization=self.org, name='Savon', slug='savon', sku='SAV',
-            cost_price=Decimal('100'), selling_price=Decimal('200'),
-            tax_rate=Decimal('0'), is_taxable=False, track_inventory=False,
-        )
-        return self.client.post(
-            '/api/v1/sales/',
-            {
-                'register': str(caisse.id), 'is_pos': True,
-                'items': [{'product': str(produit.id), 'quantity': '1', 'unit_price': '200'}],
-                'payments': [{
-                    'payment_method': str(self.payment_method.id), 'amount': '200',
-                }],
-            },
-            format='json', **self._h(),
-        )
-
-    def test_la_vente_d_un_gerant_n_entre_pas_dans_le_tiroir_d_un_caissier(self):
-        """
-        RETOURNÉ : le refus `session_d_un_autre` part, la garantie reste.
-
-        ⚠ Le gérant pouvait vendre DANS la session d'un caissier : ses ventes
-          entraient dans un tiroir qu'il ne comptait pas, et le Z du caissier
-          annonçait un excédent. Le serveur le refusait ; vendre ne demande
-          plus rien, donc le refus part - mais la vente ne se rattache PAS à
-          la session d'un autre, sans quoi le Z redeviendrait faux.
-        """
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.cashier_a,
-            opening_balance=Decimal('0'), status='open',
-        )
-        self.client.force_authenticate(user=self.manager)
-        reponse = self._vendre(self.register)
-        self.assertEqual(reponse.status_code, status.HTTP_201_CREATED, reponse.data)
-        from apps.sales.models import Sale
-        vente = Sale.objects.get(id=reponse.data['id'])
-        self.assertIsNone(vente.session_id)
-
-    def test_l_ouvreur_vend_dans_sa_session(self):
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.cashier_a,
-            opening_balance=Decimal('0'), status='open',
-        )
-        self.client.force_authenticate(user=self.cashier_a)
-        reponse = self._vendre(self.register)
-        self.assertEqual(reponse.status_code, status.HTTP_201_CREATED, reponse.data)
-
-    def test_un_autre_membre_cloture_la_session(self):
-        """Elle ne s'isole pas : un caissier parti ne bloque pas la fermeture."""
-        session = RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.cashier_a,
-            opening_balance=Decimal('0'), status='open',
-        )
-        self.client.force_authenticate(user=self.cashier_b)
-        reponse = self.client.post(
-            f'/api/v1/register-sessions/{session.id}/close/', {}, format='json', **self._h(),
-        )
-        self.assertEqual(reponse.status_code, status.HTTP_200_OK, reponse.data)
-
-    def test_une_personne_n_a_qu_une_session_ouverte(self):
-        self.client.force_authenticate(user=self.cashier_a)
-        premiere = self.client.post(
-            '/api/v1/register-sessions/open/', {'register': str(self.register.id)},
-            format='json', **self._h(),
-        )
-        self.assertEqual(premiere.status_code, status.HTTP_201_CREATED, premiere.data)
-        seconde = self.client.post(
-            '/api/v1/register-sessions/open/', {'register': str(self.caisse_a2.id)},
-            format='json', **self._h(),
-        )
-        self.assertEqual(seconde.status_code, status.HTTP_400_BAD_REQUEST, seconde.data)
-        self.assertEqual(seconde.data['code'], 'session_personnelle_ouverte')
-        self.assertIn('Caisse 1', seconde.data['error'])
-
-    def test_la_base_l_interdit_aussi(self):
-        """Le filet d'une course : deux ouvertures simultanées sur deux caisses."""
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.cashier_a,
-            opening_balance=Decimal('0'), status='open',
-        )
-        with transaction.atomic(), self.assertRaises(IntegrityError):
-            RegisterSession.objects.create(
-                organization=self.org, register=self.caisse_a2, opened_by=self.cashier_a,
-                opening_balance=Decimal('0'), status='open',
-            )
-
-    def test_le_journal_refuse_une_seconde_session(self):
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.cashier_a,
-            opening_balance=Decimal('0'), status='open',
-        )
-        self.client.force_authenticate(user=self.cashier_a)
-        reponse = self.client.post(
-            OPERATIONS,
-            {'operations': [{
-                'operation_id': '4f0c8e1e-6a7d-4a35-9d1b-9b7a1f0e0a01',
-                'kind': 'register_session.open', 'seq': 1, 'depends_on': [],
-                'occurred_at': '2026-11-14T09:00:00Z',
-                'payload': {'register': str(self.caisse_a2.id)},
-            }]},
-            format='json', **self._h(),
-        )
-        self.assertEqual(reponse.status_code, status.HTTP_200_OK, reponse.data)
-        verdict = reponse.data['results'][0]
-        self.assertEqual(verdict['verdict'], 'rejected', verdict)
-        self.assertEqual(verdict['errors']['code'], 'session_personnelle_ouverte')
 
 
 class TransfertsTests(_Perimetre):
@@ -577,7 +447,6 @@ class RevisionsDuTirageTests(_Perimetre):
 
         revisees = {t.name for t in PULL_TABLES if t.revision}
         self.assertEqual(revisees, {
-            'register_sessions',  # le fonds par devise (lot L13)
             'expenses', 'cash_movements', 'sale_returns', 'quotations',
             # Les URL des photos : elles portaient l'adresse locale de
             # `PUBLIC_BACKEND_URL`, injoignable d'un terminal (2026-11-25).
@@ -673,15 +542,11 @@ class ReglementParLeJournalTests(_Perimetre):
             cost_price=Decimal('100'), selling_price=Decimal('500'),
             tax_rate=Decimal('0'), is_taxable=False, track_inventory=False,
         )
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.cashier_a,
-            opening_balance=Decimal('0'), status='open',
-        )
         self.client.force_authenticate(user=self.cashier_a)
         reponse = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id), 'is_pos': True,
+                'is_pos': True,
                 'sale_type': 'credit', 'customer': str(self.acheteur.id),
                 'items': [{'product': str(produit.id), 'quantity': '2', 'unit_price': '500'}],
                 'payments': [],

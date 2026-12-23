@@ -51,7 +51,7 @@ class _DebtBaseTest(APITestCase):
         )
         vente = Sale.objects.create(
             organization=self.org, reference=f'VT-{nom}', customer=customer,
-            register=self.register, warehouse=self.warehouse,
+warehouse=self.warehouse,
             status=Sale.Status.PENDING, subtotal=montant, total=montant,
             amount_paid=Decimal('0'), amount_due=montant,
             sold_by=self.owner, **({'currency': devise} if devise else {}),

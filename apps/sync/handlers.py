@@ -222,64 +222,6 @@ def sale_cancel(ctx, payload):
     }
 
 
-# ----------------------------------------------------------------------- caisse
-
-
-@handler('register_session.open', permission='sales.create')
-def register_session_open(ctx, payload):
-    """
-    Ouvre une session de caisse, par le SERVICE du back-office.
-
-    Le refus le plus probable et le plus important : une contrainte d'unicité
-    interdit deux sessions ouvertes sur une même caisse. Un terminal qui a
-    ouvert une session hors ligne pendant qu'un autre le faisait aussi verra son
-    opération refusée, et toutes les ventes qui s'y rattachaient avec elle. Le
-    message doit donc dire QUI l'a ouverte et QUAND - c'est `SessionDejaOuverte`
-    qui le porte.
-
-    Ce handler créait la session à la main, sans périmètre entrepôt et sans
-    aucune ligne `RegisterSessionCurrencyBalance` : le tiroir en devise
-    secondaire partait de zéro, et le Z annonçait un écart tous les soirs.
-
-    LE FONDS COMPTÉ PAR LE CAISSIER EST UN SCALAIRE, et il faut le transmettre.
-    L'écran d'ouverture du terminal ne demande qu'un montant, en devise
-    principale, et l'envoie sous `opening_balance` (singulier). Ne relayer que
-    `opening_balances` le jetait en silence : la session ouvrait à zéro, et le
-    Z du soir annonçait un excédent égal au fonds, tous les soirs, sur toutes
-    les caisses ouvertes depuis un terminal. Les deux champs sont passés au
-    service, qui les compose dans le même ordre qu'à la clôture.
-    """
-    from apps.sales.register_sessions import (
-        CaisseIntrouvable, SessionDejaOuverte, SessionPersonnelleOuverte,
-        open_register_session,
-    )
-    from apps.sales.serializers import RegisterSessionDetailSerializer
-
-    _require(payload, 'register')
-
-    try:
-        session = open_register_session(
-            ctx.organization,
-            payload['register'],
-            ctx.user,
-            opening_balance=payload.get('opening_balance'),
-            opening_balances=payload.get('opening_balances'),
-            session_id=payload.get('id'),
-            request=ctx.request,
-        )
-    except CaisseIntrouvable as e:
-        raise OperationRejected(str(e), code='register_not_found')
-    except SessionDejaOuverte as e:
-        raise OperationRejected(str(e), code='session_already_open')
-    except SessionPersonnelleOuverte as e:
-        raise OperationRejected(str(e), code='session_personnelle_ouverte')
-
-    return {
-        'server_ids': {'session': str(session.id)},
-        'authoritative': RegisterSessionDetailSerializer(session).data,
-    }
-
-
 # ---------------------------------------------------------------------- clients
 
 
@@ -321,7 +263,6 @@ def customer_record_payment(ctx, payload):
     ses `amount_due`.
     """
     from apps.contacts.models import Customer
-    from apps.contacts.views import CustomerViewSet  # noqa: F401 - documente le chemin
     from apps.contacts import services as contacts_services
 
     _require(payload, 'customer', 'amount')
@@ -370,7 +311,6 @@ def customer_adjust_balance(ctx, payload):
     tiroir. Même corps que `CustomerViewSet.adjust_balance`.
     """
     from apps.contacts.models import Customer
-    from apps.contacts.views import CustomerViewSet  # noqa: F401 - documente le chemin
     from apps.contacts import services as contacts_services
 
     _require(payload, 'customer', 'amount')
@@ -541,55 +481,6 @@ def stock_movement_bulk_create(ctx, payload):
             'movements': StockMovementListSerializer(mouvements, many=True).data,
         },
     }
-
-
-@handler('register_session.close', permission='sales.create')
-def register_session_close(ctx, payload):
-    """
-    Clôture d'une session de caisse.
-
-    ELLE PASSE PAR LE JOURNAL, et ce n'est pas un luxe : le Z se tire au
-    comptoir, à la fermeture, souvent avant que le réseau ne revienne. Le
-    caissier compte son tiroir, imprime, et rentre chez lui ; l'opération part
-    plus tard.
-
-    Le comptage arrive PAR DEVISE (`counted_balances`) : un tiroir contient des
-    billets de plusieurs devises, et les additionner donnerait un nombre qui ne
-    correspond à aucune liasse.
-    """
-    from apps.sales.models import RegisterSession
-    from apps.sales.serializers import RegisterSessionDetailSerializer
-    from apps.sales.register_sessions import close_register_session
-
-    _require(payload, 'session')
-    session = RegisterSession.objects.filter(
-        id=payload['session'], organization=ctx.organization,
-    ).first()
-    if session is None:
-        raise OperationRejected("Cette session n'existe pas.", code='session_not_found')
-
-    _refus_si_impossible_caisse(
-        close_register_session, session, ctx.user,
-        {
-            'notes': payload.get('notes', ''),
-            'counted_balance': payload.get('counted_balance'),
-            'counted_balances': payload.get('counted_balances') or [],
-        },
-    )
-    session.refresh_from_db()
-    return {
-        'server_ids': {'register_session': str(session.id)},
-        'authoritative': RegisterSessionDetailSerializer(session).data,
-    }
-
-
-def _refus_si_impossible_caisse(fonction, *args, **kwargs):
-    """Traduit un refus de clôture en refus d'opération, donc en quarantaine."""
-    from apps.sales.register_sessions import TransitionRefusee
-    try:
-        return fonction(*args, **kwargs)
-    except TransitionRefusee as exc:
-        raise OperationRejected(str(exc), code='transition_refused')
 
 
 # --------------------------------------------------------- opérations de stock
@@ -1499,9 +1390,9 @@ def cash_movement_create(ctx, payload):
     Un mouvement de tiroir, par le SERVICE du back-office.
 
     Même défaut que la dépense, plus deux propres au tiroir : le solde
-    `balance_after` est suivi PAR DEVISE, et la session ouverte rattache le
-    mouvement à une caisse donc à un entrepôt. Sans elle, un apport de fonds
-    reste invisible aux magasiniers.
+    `balance_after` est suivi PAR DEVISE, et l'entrepôt par défaut du membre
+    rattache le mouvement à un dépôt. Sans lui, un apport de fonds reste
+    invisible aux magasiniers.
     """
     from apps.cashbook.serializers import CashMovementCreateSerializer, CashMovementDetailSerializer
     from apps.cashbook.services import create_manual_cash_movement
@@ -1542,7 +1433,7 @@ def _refus_si_impossible_cashbook(fonction, *args, **kwargs):
         return fonction(*args, **kwargs)
     except TransitionRefusee as exc:
         # Le code du refus voyage : « Opérations à corriger » dit quoi faire
-        # d'un `caisse_fermee`, et rien d'un `transition_refused` générique.
+        # d'un `depense_rejetee`, et rien d'un `transition_refused` générique.
         raise OperationRejected(str(exc), code=getattr(exc, 'code', 'transition_refused'))
 
 
@@ -1598,9 +1489,8 @@ def expense_reject(ctx, payload):
 @handler('expense.pay', permission='cashbook.pay_expense')
 def expense_pay(ctx, payload):
     """
-    Payer : l'argent sort ICI. En espèces, la caisse ouverte du payeur est
-    lue au rejeu : c'est pourquoi le terminal fait DÉPENDRE la clôture de sa
-    session des paiements encore en file.
+    Payer : l'argent sort ICI. En espèces, la sortie est rattachée à
+    l'entrepôt de la dépense : plus aucune caisse ouverte n'est exigée.
     """
     from apps.cashbook.services import pay_expense
     return _transition_depense(
@@ -1781,7 +1671,6 @@ def expense_category_update(ctx, payload):
 @handler('requisition.create', permission='requisitions.create')
 def requisition_create(ctx, payload):
     from apps.inventory.models import Warehouse
-    from apps.purchases.models import Requisition
     from apps.purchases.serializers import (
         RequisitionCreateSerializer, RequisitionSerializer,
     )

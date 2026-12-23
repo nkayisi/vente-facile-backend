@@ -48,7 +48,7 @@ from apps.inventory.models import (
 )
 from apps.organizations.models import Organization
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale, SaleReturn
+from apps.sales.models import Sale, SaleReturn
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 
 OPERATIONS = '/api/v1/sync/operations/'
@@ -97,10 +97,6 @@ class _Base(APITestCase):
             organization=self.org, name='Client', code='C1', phone='09',
             credit_limit=Decimal('0'),
         )
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.manager,
-            opening_balance=Decimal('0'), status='open',
-        )
         self.client.force_authenticate(user=self.manager)
 
     def _h(self):
@@ -117,7 +113,7 @@ class _Base(APITestCase):
 
     def _vente(self, produit, quantite='1', prix='1000.00'):
         return {
-            'register': str(self.register.id), 'warehouse': str(self.warehouse.id),
+            'warehouse': str(self.warehouse.id),
             'sale_type': 'credit', 'is_pos': True, 'customer': str(self.acheteur.id),
             'items': [{'product': str(produit.id), 'quantity': quantite, 'unit_price': prix}],
             'payments': [],
@@ -260,7 +256,6 @@ class ToleranceDuTerminalTests(_Base):
         etranger = Warehouse.objects.create(organization=autre, name='Ailleurs', code='AIL')
         corps = self._vente(self.service, prix='500.00')
         corps['warehouse'] = str(etranger.id)
-        corps.pop('register')
         self._journal('sale.create', corps, marque=None)
         self.assertFalse(ProductAvailability._base_manager.filter(warehouse=etranger).exists())
 

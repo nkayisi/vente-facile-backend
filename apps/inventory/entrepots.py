@@ -6,7 +6,7 @@ fermer et le supprimer.
 │ RIEN NE BORNAIT LA VIE D'UN ENTREPÔT, ET C'EST AINSI QU'IL « DISPARAISSAIT ».│
 │                                                                              │
 │ On pouvait supprimer l'entrepôt principal, un entrepôt qui porte du stock,  │
-│ un entrepôt où une caisse est ouverte, ou le seul entrepôt d'un caissier -  │
+│ un entrepôt où une session était ouverte, ou le seul entrepôt d'un caissier│
 │ qui ne voyait alors plus rien, sans que rien ne dise pourquoi. Plusieurs     │
 │ entrepôts pouvaient se dire « principal ». Chaque refus nomme désormais ce   │
 │ qui bloque : un « impossible » sans motif renvoie le marchand au support.    │
@@ -183,7 +183,7 @@ def membres_dont_cest_le_seul_entrepot(entrepot):
     Les membres non propriétaires dont CET entrepôt est le seul entrepôt ACTIF.
 
     Le fermer les laisserait sans aucun entrepôt où travailler : ils ne
-    pourraient plus ni vendre ni ouvrir de caisse, et liraient « Votre entrepôt
+    pourraient plus ni vendre ni compter la caisse, et liraient « Votre entrepôt
     est désactivé ».
     """
     from django.db.models import Count, Q
@@ -223,20 +223,11 @@ def _refuser_si_bloque(bloquants, codes_ignores=()):
 def desactiver(entrepot):
     """
     Ferme l'entrepôt à toute opération. Il reste lisible : son historique se
-    relit, ses ventes passées se filtrent. Ses caisses (fermées) sont
-    désactivées avec lui ; elles ne le sont pas à la réactivation, qui reste un
-    geste délibéré par caisse.
+    relit, ses ventes passées se filtrent.
     """
-    from apps.core.bulk import bulk_update_rows
-    from apps.sales.models import Register
-
     if not entrepot.is_active:
         return entrepot
     _refuser_si_bloque(_bloquants_de_fermeture(entrepot))
-    bulk_update_rows(
-        Register.objects.filter(warehouse_id=entrepot.id, is_active=True),
-        is_active=False,
-    )
     entrepot.is_active = False
     entrepot.save(update_fields=['is_active'])
     return entrepot
@@ -256,9 +247,7 @@ def supprimer(entrepot):
     Supprime (en douceur) l'entrepôt. Refusé tant qu'il porte du stock, en plus
     de tout ce qui refuse la désactivation : on transfère ou on ajuste d'abord.
     """
-    from apps.core.bulk import bulk_update_rows
     from apps.inventory.models import Stock
-    from apps.sales.models import Register
 
     bloquants = _bloquants_de_fermeture(entrepot)
     rayons = Stock.objects.filter(warehouse_id=entrepot.id).exclude(quantity=0).count()
@@ -269,10 +258,6 @@ def supprimer(entrepot):
             "transférez-le ou ajustez-le d'abord.",
         ))
     _refuser_si_bloque(bloquants)
-    bulk_update_rows(
-        Register.objects.filter(warehouse_id=entrepot.id, is_active=True),
-        is_active=False,
-    )
     # Son assortiment part avec lui : sans cela, ses articles compteraient encore
     # comme « disponibles quelque part » et échapperaient au filtre des articles
     # à affecter.

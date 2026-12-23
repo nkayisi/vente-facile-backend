@@ -342,13 +342,13 @@ def ventes_sans_sortie_de_stock():
 
 def depenses_payees_sans_sortie():
     """
-    Une dépense payée dont aucune sortie de caisse ne subsiste n'entre pas au
-    bénéfice net : il lit les SORTIES de caisse (`apps/reports/benefice.py`),
-    seul endroit où le jour du paiement est sûr.
+    Une dépense payée dont aucune sortie de caisse ne subsiste n'a pas fait
+    baisser le solde de caisse : la caisse lit les SORTIES de caisse, seul
+    endroit où le jour du paiement est sûr.
 
     Le chemin de paiement crée toujours sa sortie ; une dépense écrite à la main
     (admin Django, commande) peut ne pas en avoir. Le constat le dit plutôt que
-    de laisser un bénéfice net plus haut qu'il ne devrait.
+    de laisser un solde de caisse plus haut qu'il ne devrait.
     """
     from apps.cashbook.models import Expense
 
@@ -358,22 +358,7 @@ def depenses_payees_sans_sortie():
     return [Constat(
         AVERTISSEMENT, 'dépenses',
         f"{compte(n, 'dépense payée', 'dépenses payées')} sans sortie de caisse : "
-        "elles ne sont pas retirées du bénéfice net.",
-    )]
-
-
-def categories_a_confirmer():
-    """Les natures proposées que le propriétaire n'a pas encore tranchées."""
-    from apps.cashbook.models import ExpenseCategory
-
-    n = ExpenseCategory.objects.filter(nature_proposee__isnull=False).count()
-    if not n:
-        return [Constat(OK, 'catégories', "Aucune nature de catégorie à confirmer.")]
-    return [Constat(
-        AVERTISSEMENT, 'catégories',
-        f"{compte(n, 'catégorie de dépense', 'catégories de dépense')} dont la nature "
-        "attend la réponse du propriétaire (bandeau des catégories) : d'ici là, "
-        "elles restent des charges et réduisent le bénéfice net.",
+        "le solde de caisse ne les a pas retirées.",
     )]
 
 
@@ -482,7 +467,6 @@ VERIFICATIONS = (
     membres_sans_entrepot,
     ventes_sans_sortie_de_stock,
     depenses_payees_sans_sortie,
-    categories_a_confirmer,
     stock_hors_assortiment,
     articles_nulle_part,
     lots_incoherents,

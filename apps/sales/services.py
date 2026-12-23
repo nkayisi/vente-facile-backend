@@ -643,7 +643,7 @@ def get_loyalty_payment_method(organization):
     Moyen de paiement « cagnotte fidélité » de l'organisation, créé au besoin.
 
     Ce n'est pas de l'argent physique : il est exclu des mouvements de caisse et
-    du comptage de clôture de session.
+    du comptage de caisse.
     """
     from apps.sales.models import PaymentMethod
 
@@ -666,8 +666,8 @@ def get_advance_payment_method(organization):
 
     Comme la cagnotte de fidélité, ce n'est pas un encaissement : l'argent est
     entré au tiroir quand l'avance a été enregistrée. Il est donc exclu des
-    mouvements de caisse, et le comptage de clôture (qui ne compte que
-    ``method_type='cash'``) l'ignore déjà.
+    mouvements de caisse, et le comptage de caisse (qui ne compte que
+    les espèces) l'ignore déjà.
     """
     from apps.sales.models import PaymentMethod
 

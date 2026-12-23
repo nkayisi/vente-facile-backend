@@ -107,7 +107,7 @@ class ChampsSousHorlogeTests(TestCase):
         ('apps.core.models', 'TimeStampedModel', 'created_at'),
         ('apps.sales.models', 'Sale', 'sale_date'),
         ('apps.sales.models', 'Payment', 'paid_at'),
-        ('apps.sales.models', 'RegisterSession', 'opened_at'),
+        ('apps.cashbook.models', 'CashCount', 'counted_at'),
         ('apps.sales.models', 'SaleReturn', 'return_date'),
         ('apps.inventory.models', 'StockBatch', 'received_at'),
         ('apps.inventory.models', 'StockTransfer', 'requested_at'),

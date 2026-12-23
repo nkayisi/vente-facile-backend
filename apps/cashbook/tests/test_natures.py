@@ -231,6 +231,8 @@ class MigrationDesNaturesTests(MigrationDataTestCase):
 
     migrate_from = ('cashbook', '0012_devise_jamais_vide')
     migrate_to = ('cashbook', '0013_nature_des_categories')
+    # La migration qui retire la caisse (`sales.0029`) en dépend, de loin.
+    defaire_les_dependants = True
 
     def preparer(self, apps):
         Organization = apps.get_model('organizations', 'Organization')

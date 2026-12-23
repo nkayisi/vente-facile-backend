@@ -21,6 +21,8 @@ D = Decimal
 class RepriseDeLAssortimentTests(MigrationDataTestCase):
     migrate_from = ('inventory', '0022_disponibilite_des_articles')
     migrate_to = ('inventory', '0023_reprise_disponibilite')
+    # La migration qui retire la caisse (`sales.0029`) en dépend, de loin.
+    defaire_les_dependants = True
 
     def preparer(self, apps):
         Organization = apps.get_model('organizations', 'Organization')

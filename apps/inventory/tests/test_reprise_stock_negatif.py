@@ -181,6 +181,8 @@ class ReglementSansStockTests(_Rayons):
 class DrapeauEntrepotMigrationTests(MigrationDataTestCase):
     migrate_from = ('inventory', '0020_un_seul_principal')
     migrate_to = ('inventory', '0021_fin_du_stock_negatif')
+    # La migration qui retire la caisse (`sales.0029`) en dépend, de loin.
+    defaire_les_dependants = True
 
     def preparer(self, apps):
         Organization = apps.get_model('organizations', 'Organization')

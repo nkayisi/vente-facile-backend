@@ -94,7 +94,7 @@ class OrdreDImputationExposeTests(_Base):
 
         Sale.objects.create(
             organization=self.org, customer=self.customer, warehouse=self.warehouse,
-            register=self.register, sold_by=self.manager, status='pending',
+sold_by=self.manager, status='pending',
             total=Decimal('10.00'), amount_due=Decimal('10.00'), currency='CDF',
         )
         r = self.client.get(

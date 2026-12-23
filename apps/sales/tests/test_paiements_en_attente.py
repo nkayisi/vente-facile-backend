@@ -36,7 +36,7 @@ class PaiementsEnAttenteTests(APITestCase):
     def _vente(self, ref, vendeur, statut, total, paye, devise):
         return Sale.objects.create(
             organization=self.org, warehouse=self.d['warehouse'],
-            register=self.d['register'], reference=ref, status=statut,
+            reference=ref, status=statut,
             subtotal=total, total=total, amount_paid=paye, amount_due=total - paye,
             currency=devise, exchange_rate=D('1') if devise == 'CDF' else D('2800'),
             sold_by=vendeur, sale_date=timezone.now(),

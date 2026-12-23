@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import ReportTemplate, SavedReport, ReportExport, Dashboard, DashboardWidget
+from .models import ReportTemplate, SavedReport, Dashboard, DashboardWidget
 
 
 class ReportTemplateSerializer(serializers.ModelSerializer):
@@ -239,7 +239,7 @@ class HorsBeneficeSerializer(serializers.Serializer):
 
 class ProfitMarginSerializer(serializers.Serializer):
     """
-    Le bénéfice brut et le bénéfice net, avec leur détail.
+    Le bénéfice de la fenêtre, avec son détail. AUCUNE dépense ne le réduit.
 
     ⚠ UNE MARGE N'A PAS DE BORNE DE CHIFFRES (`max_digits=None`), ET ELLE EST
     NULLABLE. DRF quantise la SORTIE avec `context.prec = max_digits` et lève
@@ -249,10 +249,12 @@ class ProfitMarginSerializer(serializers.Serializer):
     centième, et la précision par défaut du contexte (28) suffit. Sans CA, une marge n'existe pas : `null`, jamais 0, qui se lirait
     « vendu à prix coûtant ».
 
-    Les noms d'origine restent pour les terminaux en service, avec leur sens
-    corrigé : `total_revenue` et `total_cost` sont nets des retours,
-    `total_expenses` ne compte que les CHARGES, et `net_profit` est `null`
-    quand il ne se calcule pas (filtre par vendeur, rôle borné à ses ventes).
+    `total_revenue` et `total_cost` sont nets des retours.
+
+    ⚠ DÉPRÉCIÉS (2026-12-20) : `total_expenses`, `charges_*`, `hors_benefice`
+    et `net_profit*` ne servent plus que les terminaux déjà en service. Le net
+    vaut le bénéfice, les charges zéro, les listes sont vides. À retirer quand
+    la version minimale du terminal est relevée.
     """
     currency = serializers.CharField()
     total_revenue = serializers.DecimalField(max_digits=18, decimal_places=2)

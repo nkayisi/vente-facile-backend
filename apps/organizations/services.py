@@ -113,8 +113,6 @@ EFFACES_PAR_LA_REMISE_A_ZERO = [
     ('sales', 'Sale'),
     ('sales', 'QuotationItem'),
     ('sales', 'Quotation'),
-    ('sales', 'RegisterSessionCurrencyBalance'),
-    ('sales', 'RegisterSession'),
 
     # --- Les achats. La RÉQUISITION en premier : elle ne référence aucune
     # commande - c'est tout ce qui la distingue d'un bon d'achat - mais elle
@@ -184,7 +182,7 @@ GARDES_PAR_LA_REMISE_A_ZERO = [
     # L'assortiment fait partie du catalogue : quels articles chaque entrepôt
     # vend. Le remettre à zéro obligerait à tout réaffecter. Son journal suit.
     'inventory.ProductAvailability', 'inventory.ProductAvailabilityEvent',
-    'sales.Register', 'sales.PaymentMethod',
+    'sales.PaymentMethod',
     'contacts.Customer', 'contacts.Supplier', 'contacts.SupplierProduct',
     'cashbook.IncomeCategory', 'cashbook.ExpenseCategory',
     'settings.LoyaltyProgram',

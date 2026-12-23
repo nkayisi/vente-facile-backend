@@ -44,13 +44,6 @@ class _BaseTest(APITestCase):
             organization=self.org, name='Client', code='C1', phone='09',
             credit_limit=Decimal('0'),
         )
-        # Une vente au POS exige une session OUVERTE sur la caisse : c'est la
-        # garde que le lot 4 a posée, et elle vaut ici aussi.
-        from apps.sales.models import RegisterSession
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.owner,
-            opening_balance=Decimal('0'), status='open',
-        )
         self.client.force_authenticate(user=self.owner)
 
     def _headers(self):
@@ -160,7 +153,6 @@ class DevisTests(_BaseTest):
 class RetourTests(_BaseTest):
     def _vente_due(self):
         corps = {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             # CRÉDIT : une vente comptant exige un règlement. Ici on veut
             # justement une facture DUE, pour que le retour ait une dette à
@@ -275,15 +267,10 @@ class RetourEnRolBorneTests(_BaseTest):
     def setUp(self):
         super().setUp()
         # Le gérant est le rôle le plus faible qui porte `sale_returns.create`.
-        # ⚠ Il vend ici : la session doit être la SIENNE, on ne vend que dans
-        #   sa propre session, quel que soit le rôle.
-        self.session.opened_by = self.manager
-        self.session.save(update_fields=['opened_by'])
         self.client.force_authenticate(user=self.manager)
 
     def _vente_due(self):
         corps = {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'credit',
             'is_pos': True,

@@ -149,7 +149,6 @@ class Command(BaseCommand):
 
         self._devises(org)
         entrepots = self._entrepots(org)
-        self._caisses(org, entrepots)
         self._comptes(org, entrepots)
         refs = self._catalogue(org)
         self._stock(org, entrepots, refs)
@@ -170,7 +169,7 @@ class Command(BaseCommand):
             patron.save()
 
         # ⚠ On passe par le SERVICE, jamais par un `Organization.objects.create`
-        #   à la main : il monte la branche, l'entrepôt principal, la caisse, les
+        #   à la main : il monte la branche, l'entrepôt principal, les
         #   deux moyens de paiement, les dix catégories de caisse, la devise
         #   primaire et l'abonnement d'essai. Les recréer ici donnerait une
         #   boutique qui ne ressemble pas à celle d'un vrai marchand.
@@ -216,37 +215,6 @@ class Command(BaseCommand):
             sortie[code] = w
             self.stdout.write(f"  Entrepôt {'créé ' if cree else 'déjà là'} : {w.name} ({code})")
         return sortie
-
-    def _caisses(self, org, entrepots):
-        from apps.organizations.models import Branch
-        from apps.sales.models import Register
-
-        branche = Branch.objects.filter(organization=org, is_main=True).first()
-        # ┌──────────────────────────────────────────────────────────────────┐
-        # │ UNE CAISSE SANS ENTREPÔT N'EXISTE PAS, ET NE PEUT PAS EXISTER.   │
-        # │                                                                  │
-        # │ `Register.warehouse` est une FK sans `null=True` : PostgreSQL    │
-        # │ refuse l'insertion (mesuré en montant cette boutique).           │
-        # │                                                                  │
-        # │ Conséquence à ne pas oublier : toutes les branches du terminal   │
-        # │ qui traitent ce cas - le `leftJoin warehouses` de                │
-        # │ `features/pos/caisse.ts`, le bandeau « Caisse sans entrepôt » de │
-        # │ l'onglet de vente, le repli `entrepotInconnuAdmis` - sont du     │
-        # │ code DÉFENSIF INATTEIGNABLE. Elles ne nuisent pas, mais elles ne │
-        # │ peuvent pas non plus être la cause d'un défaut observé.          │
-        # │                                                                  │
-        # │ ⚠ Ne pas confondre avec `Sale.warehouse`, qui est bien nullable  │
-        # │   (d'où `include_null_warehouse=True` sur les ventes anciennes). │
-        # └──────────────────────────────────────────────────────────────────┘
-        plan = [("REG-MAIN", "Caisse Centrale", "WH-MAIN"),
-                ("REG-NORD", "Caisse Nord", "WH-NORD")]
-        for code, nom, we in plan:
-            r, cree = Register.objects.get_or_create(
-                organization=org, code=code,
-                defaults={"name": nom, "branch": branche,
-                          "warehouse": entrepots[we], "is_active": True},
-            )
-            self.stdout.write(f"  Caisse {'créée ' if cree else 'déjà là'} : {r.name}")
 
     def _comptes(self, org, entrepots):
         from apps.core.services import PermissionService

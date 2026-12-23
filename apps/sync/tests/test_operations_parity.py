@@ -20,7 +20,7 @@ from apps.cashbook.models import CashMovement
 from apps.contacts.models import Customer, CustomerTransaction
 from apps.inventory.models import Stock, StockMovement
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 from apps.sync.models import SyncOperation
 
@@ -32,10 +32,6 @@ class _OperationsBaseTest(APITestCase):
         ctx = make_org_with_users()
         self.__dict__.update(ctx)
         self.payment_method = make_cash_payment_method(self.org)
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'), status='open',
-        )
         self.product = Product.objects.create(
             organization=self.org, name='Article', slug='article', sku='A1',
             selling_price=Decimal('2000.00'), cost_price=Decimal('1500.00'),
@@ -56,7 +52,6 @@ class _OperationsBaseTest(APITestCase):
 
     def _cart(self, **surcharges):
         corps = {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,

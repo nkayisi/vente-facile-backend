@@ -159,7 +159,6 @@ class _BaseDashboard(APITestCase):
         vente = Sale.objects.create(
             organization=self.org,
             warehouse=self.warehouse,
-            register=self.register,
             reference=f'VT-{Sale.objects.count() + 1:04d}',
             status='completed',
             subtotal=total,

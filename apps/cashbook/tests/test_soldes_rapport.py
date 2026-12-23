@@ -25,7 +25,6 @@ from rest_framework.test import APITestCase
 from apps.cashbook.models import CashMovement
 from apps.inventory.models import Warehouse
 from apps.organizations.models import OrganizationMembership
-from apps.sales.models import Register, RegisterSession
 from apps.sales.tests._helpers import make_org_with_users, make_user
 
 BASE = '/api/v1/cash-movements'
@@ -40,29 +39,15 @@ class _CaisseDuGerant(APITestCase):
     def setUp(self):
         self.d = make_org_with_users()
         self.org = self.d['org']
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.d['register'],
-            opened_by=self.d['manager'], status='closed',
-            opening_balance=Decimal('0'),
-        )
         # Un second dépôt, que le gérant n'a pas.
-        depot = Warehouse.objects.create(
+        self.depot_ailleurs = Warehouse.objects.create(
             organization=self.org, branch=self.d['branch'],
             name='Réserve', code='RES',
-        )
-        caisse = Register.objects.create(
-            organization=self.org, branch=self.d['branch'], warehouse=depot,
-            name='Caisse réserve', code='C2',
-        )
-        self.session_ailleurs = RegisterSession.objects.create(
-            organization=self.org, register=caisse,
-            opened_by=self.d['cashier_b'], status='closed',
-            opening_balance=Decimal('0'),
         )
         self.client.force_authenticate(user=self.d['manager'])
         self.client.credentials(HTTP_X_ORGANIZATION_ID=str(self.org.id))
 
-    def mvt(self, quand, sens, montant, devise='CDF', *, session=None,
+    def mvt(self, quand, sens, montant, devise='CDF', *, warehouse=None,
             annule=False, apres='0', type_=None):
         self._numero = getattr(self, '_numero', 0) + 1
         return CashMovement.objects.create(
@@ -71,7 +56,7 @@ class _CaisseDuGerant(APITestCase):
             movement_type=type_ or ('other_in' if sens == 'in' else 'other_out'),
             direction=sens, amount=Decimal(montant), currency=devise,
             movement_date=quand, created_by=self.d['manager'],
-            session=session or self.session, is_cancelled=annule,
+            warehouse=warehouse or self.d['warehouse'], is_cancelled=annule,
             balance_after=Decimal(apres),
         )
 
@@ -95,7 +80,7 @@ class OuvertureTests(_CaisseDuGerant):
         self.mvt(_le(2026, 9, 12), 'in', '999', apres='1999', annule=True)
         # Un autre dépôt : la chaîne de l'établissement le compte.
         self.mvt(_le(2026, 9, 15), 'in', '5000', apres='6999',
-                 session=self.session_ailleurs)
+                 warehouse=self.depot_ailleurs)
         self.mvt(_le(2026, 9, 25), 'out', '200', apres='6799')
         # Rejoué du journal APRÈS le 25, mais daté du 20 (l'heure du geste) :
         # son solde part du 25, et aucun mouvement suivant ne le reprendra.

@@ -57,7 +57,7 @@ class BudgetDeSerialisationTests(APITestCase):
         """Une vente portant `nb_articles` produits DISTINCTS."""
         vente = Sale.objects.create(
             organization=self.org, reference=f'VTE-{nb_articles:03d}',
-            warehouse=self.warehouse, register=self.register,
+            warehouse=self.warehouse,
             status='completed', currency='CDF',
             subtotal=Decimal('0'), total=Decimal('0'), amount_paid=Decimal('0'),
             sold_by=self.manager, sale_date=timezone.now(),
@@ -160,7 +160,7 @@ class BudgetDExportTests(BudgetDeSerialisationTests):
         """Une vente sans aucun article : rien à précharger."""
         return Sale.objects.create(
             organization=self.org, reference=reference,
-            warehouse=self.warehouse, register=self.register,
+            warehouse=self.warehouse,
             status='completed', currency='CDF',
             subtotal=Decimal('0'), total=Decimal('0'), amount_paid=Decimal('0'),
             sold_by=self.manager, sale_date=timezone.now(),

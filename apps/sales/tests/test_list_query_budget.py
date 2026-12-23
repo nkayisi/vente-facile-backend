@@ -40,7 +40,7 @@ class BudgetDeLaListeDesVentesTests(APITestCase):
             )
             vente = Sale.objects.create(
                 organization=self.org, reference=f'VTE-L-{self.rang:03d}',
-                warehouse=self.warehouse, register=self.register, customer=client,
+                warehouse=self.warehouse, customer=client,
                 status='completed', currency='CDF',
                 subtotal=Decimal('10'), total=Decimal('10'), amount_paid=Decimal('10'),
                 sold_by=self.manager, sale_date=timezone.now(),

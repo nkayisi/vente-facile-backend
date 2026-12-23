@@ -485,23 +485,19 @@ class BranchDetailSerializer(serializers.ModelSerializer):
     
     manager_name = serializers.CharField(source='manager.full_name', read_only=True)
     warehouses_count = serializers.SerializerMethodField()
-    registers_count = serializers.SerializerMethodField()
     
     class Meta:
         model = Branch
         fields = [
             'id', 'name', 'code', 'address', 'city', 'phone',
             'is_main', 'is_active', 'manager', 'manager_name',
-            'warehouses_count', 'registers_count',
+            'warehouses_count',
             'created_at', 'updated_at'
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']
 
     def get_warehouses_count(self, obj):
         return obj.warehouses.filter(is_deleted=False).count()
-
-    def get_registers_count(self, obj):
-        return obj.registers.filter(is_deleted=False).count()
 
 
 class BranchCreateSerializer(serializers.ModelSerializer):

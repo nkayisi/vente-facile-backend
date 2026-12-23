@@ -17,7 +17,6 @@ from decimal import Decimal
 import importlib
 from unittest import mock
 
-from django.apps import apps as django_apps
 from django.test import SimpleTestCase
 
 from apps.core.tests.migrations_harness import MigrationDataTestCase
@@ -29,6 +28,8 @@ QUAND = datetime(2026, 1, 1, tzinfo=tz.utc)
 class RattachementDesMouvementsTests(MigrationDataTestCase):
     migrate_from = ('cashbook', '0014_entrepot_du_mouvement')
     migrate_to = ('cashbook', '0015_rattacher_les_mouvements')
+    # La migration qui retire la caisse (`sales.0029`) en dépend.
+    defaire_les_dependants = True
 
     def preparer(self, apps):
         Organization = apps.get_model('organizations', 'Organization')
@@ -166,9 +167,6 @@ class RattachementDesMouvementsTests(MigrationDataTestCase):
         from django.db.migrations.executor import MigrationExecutor
         from django.db import connection
 
-        from apps.cashbook.migrations import (
-            __name__ as _,  # noqa: F401  (l'app est chargée)
-        )
         migration = MigrationExecutor(connection).loader.get_migration(
             'cashbook', '0015_rattacher_les_mouvements')
         rattacher = migration.operations[0].code
@@ -198,11 +196,15 @@ class LesFiltresNeDemandentQueLEcrivableTests(SimpleTestCase):
         module = importlib.import_module(
             'apps.cashbook.migrations.0015_rattacher_les_mouvements')
         captures = []
+        # ⚠ Un registre FACTICE, jamais `django.apps.apps` : les modèles de la
+        #   caisse (`RegisterSession`) n'existent plus dans le registre vivant
+        #   depuis `sales/0029`, et `_remplir` est neutralisé de toute façon,
+        #   donc aucun modèle ne sert qu'à construire ses sous-requêtes.
         with mock.patch.object(
             module, '_remplir',
             side_effect=lambda _modele, _sous_requete, filtre: captures.append(filtre),
         ):
-            module.rattacher(django_apps, None)
+            module.rattacher(mock.MagicMock(), None)
         return captures
 
     def test_chaque_chemin_exige_une_source_qui_porte_un_depot(self):

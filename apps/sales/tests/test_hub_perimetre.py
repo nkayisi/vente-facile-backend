@@ -35,7 +35,7 @@ class _HubBase(APITestCase):
         paye = total if paye is None else paye
         vente = Sale.objects.create(
             organization=self.org, warehouse=self.d['warehouse'],
-            register=self.d['register'], reference=ref, status=statut,
+            reference=ref, status=statut,
             subtotal=total, total=total, amount_paid=paye,
             amount_due=total - paye, currency=devise,
             exchange_rate=taux, sold_by=vendeur, sale_date=timezone.now(),

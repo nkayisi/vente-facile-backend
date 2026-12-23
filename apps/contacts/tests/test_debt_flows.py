@@ -18,24 +18,19 @@ from apps.contacts import services as contacts_services
 from apps.contacts.models import Customer, CustomerBalance, CustomerTransaction
 from apps.inventory.models import Stock
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.settings.models import Currency, OrganizationCurrency
 
 from apps.sales.tests._helpers import make_org_with_users, make_cash_payment_method
 
 
 class _DebtBaseTest(APITestCase):
-    """Org + session ouverte + produit en stock + client avec du crédit."""
+    """Org + produit en stock + client avec du crédit."""
 
     def setUp(self):
         ctx = make_org_with_users()
         self.__dict__.update(ctx)
         self.payment_method = make_cash_payment_method(self.org)
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'),
-            status='open',
-        )
         self.product = Product.objects.create(
             organization=self.org, name='Produit', sku='P1',
             selling_price=Decimal('2000.00'), cost_price=Decimal('1500.00'),
@@ -57,7 +52,6 @@ class _DebtBaseTest(APITestCase):
                      payments=None, customer=True):
         self.client.force_authenticate(user=self.cashier_a)
         payload = {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': sale_type,
             'is_pos': True,

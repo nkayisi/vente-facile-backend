@@ -33,7 +33,7 @@ from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 from apps.notifications.models import Alert
 from apps.organizations.models import Organization, OrganizationMembership
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.sales.tests._helpers import make_org_with_users, make_user
 from apps.settings.models import OrganizationSettings
 
@@ -251,15 +251,11 @@ class VenteTests(_Socle):
             organization=self.org, name='Client', code='C1', phone='09',
             credit_limit=Decimal('0'),
         )
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.manager,
-            opening_balance=Decimal('0'), status='open',
-        )
         self.client.force_authenticate(user=self.manager)
 
     def _vendre(self, quantite):
         return self._post('/api/v1/sales/', {
-            'register': str(self.register.id), 'warehouse': str(self.warehouse.id),
+            'warehouse': str(self.warehouse.id),
             'sale_type': 'credit', 'is_pos': True, 'customer': str(self.acheteur.id),
             'items': [{'product': str(self.lait.id), 'quantity': str(quantite),
                        'unit_price': '1000.00'}],

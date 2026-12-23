@@ -24,10 +24,10 @@ from decimal import Decimal
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from apps.inventory.models import InventorySession, Stock, Warehouse
+from apps.inventory.models import InventorySession, Stock
 from apps.organizations.models import OrganizationMembership
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 from apps.sync.models import SyncOperation
 from apps.sync.operations import HANDLERS, HANDLER_PERMISSIONS
@@ -69,7 +69,7 @@ class ContratDesPermissionsTests(APITestCase):
         )
         from apps.purchases.views import RequisitionViewSet
         from apps.sales.views import (
-            QuotationViewSet, RegisterSessionViewSet, SaleReturnViewSet, SaleViewSet,
+            QuotationViewSet, SaleReturnViewSet, SaleViewSet,
         )
 
         #: kind -> (ViewSet, action de la vue qui rejoue le même acte)
@@ -77,8 +77,6 @@ class ContratDesPermissionsTests(APITestCase):
             'sale.create': (SaleViewSet, 'create'),
             'sale.add_payment': (SaleViewSet, 'add_payment'),
             'sale.cancel': (SaleViewSet, 'cancel'),
-            'register_session.open': (RegisterSessionViewSet, 'open'),
-            'register_session.close': (RegisterSessionViewSet, 'close'),
             'customer.create': (CustomerViewSet, 'create'),
             'customer.record_payment': (CustomerViewSet, 'record_payment'),
             'customer.adjust_balance': (CustomerViewSet, 'adjust_balance'),
@@ -179,10 +177,6 @@ class _RefusBaseTest(APITestCase):
             organization=self.org, product=self.produit, warehouse=self.warehouse,
             quantity=Decimal('100.000'), avg_cost=Decimal('1500.00'),
         )
-        self.session_caisse = RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'), status='open',
-        )
         self.client.force_authenticate(user=self.cashier_a)
 
     def _headers(self):
@@ -202,7 +196,6 @@ class _RefusBaseTest(APITestCase):
 
     def _panier(self):
         return {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,

@@ -26,7 +26,7 @@ from apps.cashbook.models import CashMovement
 from apps.contacts.models import Customer, CustomerTransaction
 from apps.inventory.models import Stock
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 
 OPERATIONS = '/api/v1/sync/operations/'
@@ -49,10 +49,6 @@ class AnnulationParityTests(APITestCase):
         self.acheteur = Customer.objects.create(
             organization=self.org, name='Client', code='C1', phone='09',
             credit_limit=Decimal('0'),
-        )
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.cashier_a,
-            opening_balance=Decimal('0'), status='open',
         )
         # ┌──────────────────────────────────────────────────────────────────┐
         # │ LA RÈGLE « SES PROPRES VENTES » NE MORD QUE SUR CE CAS-LÀ.       │
@@ -88,7 +84,6 @@ class AnnulationParityTests(APITestCase):
         reponse = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id),
                 'warehouse': str(self.warehouse.id),
                 'sale_type': 'retail', 'is_pos': True,
                 'items': [{
@@ -176,7 +171,6 @@ class AnnulationParityTests(APITestCase):
         vente = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id),
                 'warehouse': str(self.warehouse.id),
                 'sale_type': 'credit', 'is_pos': True,
                 'customer': str(self.acheteur.id),

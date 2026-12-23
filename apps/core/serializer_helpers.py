@@ -12,7 +12,7 @@ Usage type dans un ``__init__`` de serializer ::
     class SaleCreateSerializer(serializers.ModelSerializer):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            scope_fk_to_org(self, 'customer', 'register', 'warehouse', 'price_list')
+            scope_fk_to_org(self, 'customer', 'warehouse', 'price_list')
 
 Conditions :
 - ``self.context['request']`` doit contenir le header ``X-Organization-ID``
@@ -25,7 +25,6 @@ Conditions :
 """
 from __future__ import annotations
 
-from typing import Iterable
 
 
 def scope_fk_to_org(serializer, *fk_names: str) -> None:

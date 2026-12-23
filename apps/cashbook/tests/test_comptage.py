@@ -17,6 +17,8 @@ from decimal import Decimal
 
 from django.test import TestCase
 
+from rest_framework.exceptions import ValidationError
+
 from apps.cashbook.comptage import (
     AUCUN_COMPTAGE,
     AUCUN_ECART,
@@ -26,11 +28,13 @@ from apps.cashbook.comptage import (
     NoteRequise,
     attendu,
     enregistrer_comptage,
+    entrepots_du_comptage,
     inscrire_ecart,
 )
 from apps.cashbook.models import CashCount, CashMovement
 from apps.cashbook.services import TransitionRefusee, _movement
 from apps.inventory.models import Warehouse
+from apps.organizations.models import Organization, OrganizationMembership
 from apps.sales.models import PaymentMethod
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 from apps.settings.models import Currency, OrganizationCurrency
@@ -42,6 +46,7 @@ class _Base(TestCase):
     @classmethod
     def setUpTestData(cls):
         d = make_org_with_users()
+        cls._donnees = d
         cls.org = d['org']
         cls.caissier = d['cashier_a']
         cls.collegue = d['cashier_b']
@@ -141,6 +146,23 @@ class AttenduTests(_Base):
         a = attendu(self.org, self.caissier, [])
         self.assertEqual(a['CDF']['expected'], Decimal('250.00'))
 
+    def test_un_recouvrement_de_dette_SANS_piece_entre_dans_le_comptage_de_son_auteur(self):
+        """
+        Une dette encaissée en espèces n'a ni vente ni dépense : sans dépôt par
+        défaut, ces espèces n'entreraient dans le comptage de personne et le
+        caissier compterait un écart de son montant.
+        """
+        m = _movement(
+            self.org, direction='in', movement_type='debt_collection',
+            amount=Decimal('700'), currency='CDF', description='dette',
+            payment_method=self.especes, user=self.caissier,
+        )
+        self.assertEqual(m.warehouse_id, self.depot.id)
+        a = attendu(self.org, self.caissier, [self.depot.id])
+        self.assertEqual(a['CDF']['expected'], Decimal('700'))
+        # Contrôle : le collègue, qui n'a rien encaissé, n'a rien d'attendu.
+        self.assertEqual(attendu(self.org, self.collegue, [self.depot.id]), {})
+
     def test_un_mouvement_annule_ne_compte_pas(self):
         self.mouvement(montant='1000')
         self.mouvement(montant='4000', annule=True)
@@ -168,6 +190,82 @@ class AttenduTests(_Base):
         self.mouvement(montant='500', genre='fund_in')
         a = attendu(self.org, self.caissier, [self.depot.id])
         self.assertEqual(a['CDF']['expected'], Decimal('500.00'))
+
+
+class PerimetreDuComptageTests(_Base):
+    """
+    Les dépôts qu'un comptage porte, par membre : le propriétaire n'a aucune
+    affectation (son rôle lui ouvre tout), et c'est ce qui le faisait compter
+    « hors dépôt ».
+    """
+
+    def _membre(self, utilisateur):
+        return OrganizationMembership.objects.get(
+            user=utilisateur, organization=self.org
+        )
+
+    def test_le_proprietaire_compte_sur_TOUS_les_depots_actifs(self):
+        d = self._donnees
+        depots = entrepots_du_comptage(self._membre(d['owner']), None)
+        self.assertEqual({str(x) for x in depots}, {str(self.depot.id), str(self.reserve.id)})
+
+    def test_l_attendu_du_proprietaire_compte_ses_ventes_en_depot(self):
+        """Le défaut d'origine : une liste vide lue « hors dépôt »."""
+        d = self._donnees
+        self.mouvement(montant='1000', auteur=d['owner'], depot=self.depot)
+        self.mouvement(montant='400', auteur=d['owner'], depot=self.reserve)
+        self.mouvement(montant='250', auteur=d['owner'], depot=None)
+
+        depots = entrepots_du_comptage(self._membre(d['owner']), None)
+        a = attendu(self.org, d['owner'], depots)
+        self.assertEqual(a['CDF']['expected'], Decimal('1400.00'))
+
+    def test_hors_depot_se_demande_explicitement(self):
+        d = self._donnees
+        self.mouvement(montant='1000', auteur=d['owner'], depot=self.depot)
+        self.mouvement(montant='250', auteur=d['owner'], depot=None)
+
+        depots = entrepots_du_comptage(self._membre(d['owner']), [])
+        self.assertEqual(depots, [])
+        a = attendu(self.org, d['owner'], depots)
+        self.assertEqual(a['CDF']['expected'], Decimal('250.00'))
+
+    def test_le_defaut_exclut_un_depot_desactive(self):
+        Warehouse.objects.filter(id=self.reserve.id).update(is_active=False)
+        d = self._donnees
+        owner = entrepots_du_comptage(self._membre(d['owner']), None)
+        self.assertEqual([str(x) for x in owner], [str(self.depot.id)])
+
+        # Un membre borné, affecté aux deux : le dépôt fermé n'est plus un tiroir.
+        gerant = self._membre(d['manager'])
+        gerant.assigned_warehouses.add(self.reserve)
+        self.assertEqual(
+            [str(x) for x in entrepots_du_comptage(gerant, None)],
+            [str(self.depot.id)],
+        )
+
+    def test_un_depot_inactif_DEMANDE_reste_honore_s_il_est_au_membre(self):
+        Warehouse.objects.filter(id=self.reserve.id).update(is_active=False)
+        d = self._donnees
+        depots = entrepots_du_comptage(self._membre(d['owner']), [str(self.reserve.id)])
+        self.assertEqual(depots, [str(self.reserve.id)])
+
+    def test_un_depot_d_une_autre_organisation_est_refuse_au_proprietaire(self):
+        d = self._donnees
+        autre = Organization.objects.create(name='Autre', slug='autre-org')
+        etranger = Warehouse.objects.create(
+            organization=autre, name='Ailleurs', code='AIL',
+        )
+        with self.assertRaises(ValidationError):
+            entrepots_du_comptage(self._membre(d['owner']), [str(etranger.id)])
+        with self.assertRaises(ValidationError):
+            entrepots_du_comptage(self._membre(d['owner']), ['pas-un-uuid'])
+
+    def test_un_gerant_ne_compte_pas_hors_de_ses_depots(self):
+        """Le contrôle : la borne du rôle est toujours opposée."""
+        d = self._donnees
+        with self.assertRaises(ValidationError):
+            entrepots_du_comptage(self._membre(d['manager']), [str(self.reserve.id)])
 
 
 class EnregistrementTests(_Base):

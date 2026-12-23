@@ -24,7 +24,7 @@ class RapportCaisseAnnulesTests(APITestCase):
         self.org = self.d['org']
         self.vente = Sale.objects.create(
             organization=self.org, warehouse=self.d['warehouse'],
-            register=self.d['register'], reference='VT-1', status='completed',
+            reference='VT-1', status='completed',
             subtotal=D('500'), total=D('500'), amount_paid=D('500'), currency='CDF',
             sold_by=self.d['manager'], sale_date=timezone.now(),
         )

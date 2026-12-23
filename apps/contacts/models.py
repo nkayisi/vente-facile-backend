@@ -2,7 +2,7 @@ from django.db import models
 from django.conf import settings
 from django.core.validators import MinValueValidator
 from decimal import Decimal
-from apps.core.models import TenantModel, TenantSoftDeleteModel, TenantSyncableModel
+from apps.core.models import TenantModel, TenantSyncableModel
 from apps.core.managers import TenantSoftDeleteManager
 
 
@@ -51,8 +51,8 @@ class Customer(TenantSyncableModel):
     # réelle, devise par devise, vit dans `CustomerBalance` : un client peut
     # devoir 50 USD ET 40 000 CDF, deux montants qu'on n'additionne jamais tels
     # quels. Ce champ scalaire reste la vue comptable agrégée (limite de crédit,
-    # tri, rapports, sync mobile), sur le même principe que les champs scalaires
-    # de `RegisterSession` face à `RegisterSessionCurrencyBalance`.
+    # tri, rapports, sync mobile), sur le même principe que les scalaires de
+    # `Sale` face à `SaleCurrencyTotal`.
     #
     # Ne jamais l'écrire directement : passer par `apps.contacts.services`.
     current_balance = models.DecimalField(

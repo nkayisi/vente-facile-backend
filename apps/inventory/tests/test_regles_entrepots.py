@@ -7,17 +7,15 @@ La vie d'un entrepôt : le créer, le modifier, le fermer, le supprimer.
 │ - Créer, activer, désactiver, désigner le principal, supprimer : le          │
 │   PROPRIÉTAIRE seul. Le gérant renomme et réadresse SES entrepôts.           │
 │ - Un seul principal, qui ne se désactive ni ne se supprime.                  │
-│ - Fermer est refusé, en NOMMANT ce qui bloque, tant qu'une caisse est        │
-│   ouverte, qu'un transfert est en route, qu'un inventaire n'est pas fini,   │
-│   ou que c'est le seul entrepôt actif d'un membre. Supprimer l'est aussi    │
-│   tant qu'il porte du stock.                                                 │
+│ - Fermer est refusé, en NOMMANT ce qui bloque, tant qu'un transfert est en   │
+│   route, qu'un inventaire n'est pas fini, ou que c'est le seul entrepôt     │
+│   actif d'un membre. Supprimer l'est aussi tant qu'il porte du stock.       │
 │ - Un entrepôt désactivé est fermé à toute opération et ne s'affecte plus.   │
 └──────────────────────────────────────────────────────────────────────────────┘
 
 ⚠ Les refus se lisent par leur `code`, au premier niveau : c'est lui que le
 back-office et le terminal lisent pour dire quoi faire.
 """
-from datetime import date
 from decimal import Decimal
 
 from django.core.management import call_command
@@ -30,8 +28,7 @@ from apps.inventory.models import (
 )
 from apps.organizations.models import OrganizationMembership
 from apps.products.models import Product
-from apps.sales.models import Register, RegisterSession
-from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users, make_user
+from apps.sales.tests._helpers import make_org_with_users, make_user
 
 R = OrganizationMembership.Role
 
@@ -45,10 +42,6 @@ class _Entrepots(APITestCase):
         self.depot_a = self.warehouse
         self.depot_b = Warehouse.objects.create(
             organization=self.org, branch=self.branch, name='Boutique B', code='WH-B',
-        )
-        self.caisse_b = Register.objects.create(
-            organization=self.org, branch=self.branch, warehouse=self.depot_b,
-            name='Caisse B', code='CB',
         )
         self.caissier_b = make_user('cb@e.test', 'Caissier', 'B')
         m = OrganizationMembership.objects.create(
@@ -168,24 +161,17 @@ class FermerTests(_Entrepots):
         self.assertEqual(reponse.status_code, status.HTTP_400_BAD_REQUEST, reponse.data)
         self.assertEqual(self._code(reponse), 'entrepot_principal')
 
-    def test_une_caisse_ouverte_NE_BLOQUE_PLUS(self):
+    def test_un_depot_sans_document_en_cours_se_desactive(self):
         """
-        RETOURNÉ : le blocage `session_ouverte` demandait de clôturer avant de
-        fermer un dépôt. Vendre ne demande plus d'ouvrir un comptoir, donc il
-        n'y a plus de comptoir à clôturer - et ce que le blocage protégeait,
-        des ventes rattachées à un tiroir qu'on ferme, l'est désormais par
-        l'entrepôt que chaque vente porte. Ce qui bloque encore, ce sont les
-        documents en cours : transferts en route et inventaires ouverts.
+        La caisse n'existe plus : rien à clôturer avant de fermer un dépôt. Ce
+        qui bloque encore, ce sont les documents en cours (transferts en route,
+        inventaires ouverts), et c'est ce que les tests voisins tiennent.
         """
         # Le caissier garde un dépôt : sans cela c'est `seul_entrepot_actif`
         # qui refuse, et le test passerait pour une raison qui n'est pas la
         # sienne.
         OrganizationMembership.objects.get(user=self.caissier_b).assigned_warehouses.set(
             [self.depot_a]
-        )
-        RegisterSession.objects.create(
-            organization=self.org, register=self.caisse_b, opened_by=self.caissier_b,
-            opening_balance=Decimal('0'), status='open',
         )
         reponse = self._patch(self.owner, self.depot_b, {'is_active': False})
         self.assertEqual(reponse.status_code, status.HTTP_200_OK, reponse.data)
@@ -216,14 +202,14 @@ class FermerTests(_Entrepots):
         self.assertEqual(self._code(reponse), 'seul_entrepot_actif')
         self.assertIn('Caissier B', reponse.json()['detail'])
 
-    def test_desactiver_ferme_les_caisses_et_garde_l_historique(self):
+    def test_desactiver_garde_l_historique(self):
         OrganizationMembership.objects.get(user=self.caissier_b).assigned_warehouses.set(
             [self.depot_a]
         )
         reponse = self._patch(self.owner, self.depot_b, {'is_active': False})
         self.assertEqual(reponse.status_code, status.HTTP_200_OK, reponse.data)
-        self.caisse_b.refresh_from_db()
-        self.assertFalse(self.caisse_b.is_active)
+        self.depot_b.refresh_from_db()
+        self.assertFalse(self.depot_b.is_active)
         # Il reste lisible : on relit son passé, on filtre ses ventes.
         self.client.force_authenticate(user=self.owner)
         liste = self.client.get('/api/v1/warehouses/', {'page_size': 100}, **self._h())
@@ -407,6 +393,8 @@ class CommandeDeRepriseTests(_Entrepots):
 class UnSeulPrincipalMigrationTests(MigrationDataTestCase):
     migrate_from = ('inventory', '0019_horloge_metier')
     migrate_to = ('inventory', '0020_un_seul_principal')
+    # La migration qui retire la caisse (`sales.0029`) en dépend, de loin.
+    defaire_les_dependants = True
 
     def preparer(self, apps):
         Organization = apps.get_model('organizations', 'Organization')

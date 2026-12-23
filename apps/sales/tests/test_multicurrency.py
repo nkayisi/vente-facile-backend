@@ -7,7 +7,6 @@ Couverture :
 - Facture en USD réglée en DEUX devises (10 USD + 23 000 CDF) → split correct,
   un mouvement de caisse PAR devise réellement remise.
 - Monnaie rendue dans la devise choisie par le caissier.
-- Fermeture de session : soldes attendus PAR devise + écart si comptage divergent.
 """
 from decimal import Decimal
 
@@ -16,7 +15,7 @@ from rest_framework.test import APITestCase
 
 from apps.inventory.models import Stock
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale, Payment
+from apps.sales.models import Sale, Payment
 from apps.cashbook.models import CashMovement
 from apps.settings.models import Currency, OrganizationCurrency
 
@@ -51,11 +50,6 @@ class _BaseMultiCurrencyTest(APITestCase):
         from apps.settings.services import CurrencyService
         CurrencyService.invalidate_cache(self.org)
 
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'),
-            status='open',
-        )
         self.product = Product.objects.create(
             organization=self.org, name='Article', sku='ART-1',
             cost_price=Decimal('1000.00'), selling_price=Decimal('2000.00'),
@@ -71,7 +65,6 @@ class _BaseMultiCurrencyTest(APITestCase):
 
     def _sale(self, **overrides):
         payload = {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,
@@ -179,59 +172,6 @@ class UsdInvoiceTests(_BaseMultiCurrencyTest):
         self.assertEqual(change_mv.direction, 'out')
         self.assertEqual(change_mv.currency, 'CDF')
         self.assertEqual(change_mv.amount, Decimal('14000.00'))
-
-
-class SessionCloseByCurrencyTests(_BaseMultiCurrencyTest):
-
-    def test_close_reconciles_each_currency(self):
-        # Vente 1 : 20 USD encaissés en USD.
-        r1 = self._sale(
-            currency='USD', exchange_rate='2800.000000',
-            items=[{'product': str(self.product.id), 'quantity': '1', 'unit_price': '20.00'}],
-            payments=[{'payment_method': str(self.payment_method.id),
-                       'tendered_amount': '20.00', 'currency': 'USD'}],
-        )
-        self.assertEqual(r1.status_code, status.HTTP_201_CREATED, r1.content)
-        # Vente 2 : 40 000 CDF encaissés en CDF.
-        r2 = self._sale(
-            items=[{'product': str(self.product.id), 'quantity': '1', 'unit_price': '40000.00'}],
-            payments=[{'payment_method': str(self.payment_method.id), 'amount': '40000.00'}],
-        )
-        self.assertEqual(r2.status_code, status.HTTP_201_CREATED, r2.content)
-
-        # Fermeture avec comptage exact par devise → aucun écart.
-        self.client.force_authenticate(user=self.cashier_a)
-        resp = self.client.post(
-            f'/api/v1/register-sessions/{self.session.id}/close/',
-            {'counted_balances': [
-                {'currency': 'USD', 'amount': '20.00'},
-                {'currency': 'CDF', 'amount': '40000.00'},
-            ]},
-            format='json', **self._headers(),
-        )
-        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content)
-        balances = {b['currency']: b for b in resp.data['currency_balances']}
-        self.assertEqual(Decimal(balances['USD']['expected_balance']), Decimal('20.00'))
-        self.assertEqual(Decimal(balances['USD']['difference']), Decimal('0.00'))
-        self.assertEqual(Decimal(balances['CDF']['expected_balance']), Decimal('40000.00'))
-        self.assertEqual(Decimal(balances['CDF']['difference']), Decimal('0.00'))
-
-    def test_close_flags_shortfall_requires_note(self):
-        self._sale(
-            currency='USD', exchange_rate='2800.000000',
-            items=[{'product': str(self.product.id), 'quantity': '1', 'unit_price': '20.00'}],
-            payments=[{'payment_method': str(self.payment_method.id),
-                       'tendered_amount': '20.00', 'currency': 'USD'}],
-        )
-        self.client.force_authenticate(user=self.cashier_a)
-        # Comptage USD inférieur à l'attendu, sans note → refus.
-        resp = self.client.post(
-            f'/api/v1/register-sessions/{self.session.id}/close/',
-            {'counted_balances': [{'currency': 'USD', 'amount': '18.00'}]},
-            format='json', **self._headers(),
-        )
-        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.content)
-        self.assertIn('notes', resp.data)
 
 
 class DefaultCurrencyResolutionTests(_BaseMultiCurrencyTest):

@@ -2,11 +2,10 @@
 Serializers DRF pour l'app Sales (POS).
 """
 from rest_framework import serializers
-from rest_framework.exceptions import ErrorDetail, ValidationError as DRFValidationError
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from decimal import Decimal
 from django.db import transaction
 from .models import (
-    Register, RegisterSession, RegisterSessionCurrencyBalance,
     Sale, SaleItem, PaymentMethod, Payment,
     SaleReturn, SaleReturnItem, Quotation, QuotationItem,
     SaleCurrencyTotal,
@@ -18,278 +17,6 @@ from apps.core.warehouse_scope import (
     exiger_entrepot_actionnable_requete,
     get_membership_for_request,
 )
-
-
-# =============================================================================
-# REGISTER SERIALIZERS
-# =============================================================================
-
-class RegisterSerializer(serializers.ModelSerializer):
-    """Serializer pour les caisses."""
-    
-    branch_name = serializers.CharField(source='branch.name', read_only=True)
-    warehouse_name = serializers.CharField(source='warehouse.name', read_only=True)
-    current_session = serializers.SerializerMethodField()
-    # Le fonds que la prochaine ouverture reprendra si rien n'est saisi : voir
-    # `register_sessions.fonds_herite`, que l'ouverture applique elle-même.
-    inherited_opening_balances = serializers.SerializerMethodField()
-    
-    class Meta:
-        model = Register
-        fields = [
-            'id', 'name', 'code', 'branch', 'branch_name',
-            'warehouse', 'warehouse_name', 'is_active',
-            'receipt_header', 'receipt_footer', 'current_session',
-            'inherited_opening_balances',
-            'created_at'
-        ]
-        read_only_fields = ['id', 'created_at']
-        # La succursale n'est plus saisie dans l'UI : elle suit l'entrepôt et est
-        # dérivée côté serveur si absente (cf. validate).
-        extra_kwargs = {
-            'branch': {'required': False, 'allow_null': True},
-        }
-
-    @staticmethod
-    def _default_branch_for(organization_id):
-        """Succursale par défaut d'une organisation : la principale (``is_main``),
-        sinon la première par ordre alphabétique."""
-        from apps.organizations.models import Branch
-        qs = Branch.objects.filter(organization_id=organization_id, is_deleted=False)
-        return qs.filter(is_main=True).first() or qs.order_by('name').first()
-
-    def validate(self, attrs):
-        instance = getattr(self, 'instance', None)
-
-        if 'warehouse' in attrs:
-            warehouse = attrs['warehouse']
-        else:
-            warehouse = instance.warehouse if instance is not None else None
-
-        if warehouse is None:
-            raise serializers.ValidationError(
-                {'warehouse': 'Entrepôt requis.'}
-            )
-
-        # La succursale suit l'entrepôt : succursale fournie > succursale de
-        # l'entrepôt > succursale principale de l'org > succursale existante.
-        branch = (
-            attrs.get('branch')
-            or warehouse.branch
-            or self._default_branch_for(warehouse.organization_id)
-        )
-        if branch is None and instance is not None:
-            branch = instance.branch
-
-        if branch is None:
-            raise serializers.ValidationError(
-                {'branch': 'Aucune succursale disponible pour cette organisation.'}
-            )
-
-        if warehouse.organization_id != branch.organization_id:
-            raise serializers.ValidationError({
-                'warehouse':
-                    'L\'entrepôt doit appartenir à la même organisation que la succursale.'
-            })
-
-        wh_branch_id = getattr(warehouse, 'branch_id', None)
-        if wh_branch_id is not None and wh_branch_id != branch.id:
-            raise serializers.ValidationError({
-                'warehouse': 'Cet entrepôt est rattaché à une autre succursale.'
-            })
-
-        # Injecter la succursale dérivée pour qu'elle soit persistée même quand
-        # le client ne l'envoie pas.
-        attrs['branch'] = branch
-        return attrs
-
-    def get_inherited_opening_balances(self, obj):
-        """``[{currency, amount}]``, la devise principale en tête."""
-        from .register_sessions import fonds_herite
-
-        principale = getattr(obj.organization, 'currency', None) or 'CDF'
-        herite = fonds_herite(obj, principale)
-        ordre = sorted(herite, key=lambda d: (d != principale, d))
-        return [{'currency': d, 'amount': str(herite[d])} for d in ordre]
-
-    def get_current_session(self, obj):
-        """Retourne la session active si elle existe."""
-        session = obj.sessions.filter(status='open').first()
-        if session:
-            return {
-                'id': str(session.id),
-                'opened_by': session.opened_by.full_name,
-                'opening_balance': str(session.opening_balance),
-                'opened_at': session.opened_at
-            }
-        return None
-
-
-# =============================================================================
-# REGISTER SESSION SERIALIZERS
-# =============================================================================
-
-class RegisterSessionCurrencyBalanceSerializer(serializers.ModelSerializer):
-    """Solde de caisse d'une session, ventilé par devise."""
-
-    class Meta:
-        model = RegisterSessionCurrencyBalance
-        fields = [
-            'currency', 'opening_balance', 'expected_balance',
-            'counted_balance', 'difference',
-        ]
-
-
-class RegisterSessionListSerializer(serializers.ModelSerializer):
-    """Serializer léger pour les listes de sessions."""
-
-    currency_balances = RegisterSessionCurrencyBalanceSerializer(many=True, read_only=True)
-    register_name = serializers.CharField(source='register.name', read_only=True)
-    warehouse = serializers.CharField(source='register.warehouse.id', read_only=True)
-    warehouse_name = serializers.CharField(source='register.warehouse.name', read_only=True)
-    opened_by_name = serializers.CharField(source='opened_by.full_name', read_only=True)
-    closed_by_name = serializers.CharField(source='closed_by.full_name', read_only=True)
-    sales_count = serializers.SerializerMethodField()
-    sales_total = serializers.SerializerMethodField()
-    # Ce que le tiroir d'une session OUVERTE doit contenir, par devise : le
-    # calcul même de la clôture (`register_sessions.attendu_par_devise`), pour
-    # que l'écran de clôture compare le comptage au bon chiffre.
-    expected_balances = serializers.SerializerMethodField()
-    
-    class Meta:
-        model = RegisterSession
-        fields = [
-            'id', 'register', 'register_name',
-            'warehouse', 'warehouse_name',
-            'opened_by', 'opened_by_name',
-            'closed_by', 'closed_by_name',
-            'status', 'opening_balance', 'closing_balance',
-            'expected_balance', 'difference',
-            'currency_balances', 'expected_balances',
-            'opened_at', 'closed_at',
-            'sales_count', 'sales_total'
-        ]
-        read_only_fields = ['id', 'opened_at']
-
-    def get_expected_balances(self, obj):
-        """``[{currency, opening, cash_in, cash_out, expected}]`` ; vide une fois close."""
-        if obj.status != 'open':
-            # Une session close porte son attendu FIGÉ dans `currency_balances`.
-            return []
-        from .register_sessions import attendu_par_devise
-
-        principale = obj.organization.currency or 'CDF'
-        attendu = attendu_par_devise(obj)
-        ordre = sorted(attendu, key=lambda d: (d != principale, d))
-        return [
-            {
-                'currency': d,
-                'opening': str(attendu[d]['opening']),
-                'cash_in': str(attendu[d]['cash_in']),
-                'cash_out': str(attendu[d]['cash_out']),
-                'expected': str(attendu[d]['expected']),
-            }
-            for d in ordre
-        ]
-
-    def get_sales_count(self, obj):
-        return obj.sales.filter(status='completed').count()
-
-    def get_sales_total(self, obj):
-        total = obj.sales.filter(status='completed').aggregate(
-            total=serializers.models.Sum('total')
-        )['total']
-        return str(total or Decimal('0.00'))
-
-
-class RegisterSessionDetailSerializer(RegisterSessionListSerializer):
-    """Serializer complet pour le détail d'une session."""
-    
-    payments_summary = serializers.SerializerMethodField()
-    
-    class Meta(RegisterSessionListSerializer.Meta):
-        fields = RegisterSessionListSerializer.Meta.fields + ['notes', 'payments_summary']
-
-    def get_payments_summary(self, obj):
-        """
-        Encaissements par moyen ET par devise du billet : ce qui est entré.
-
-        ⚠ Le MONTANT REMIS (`tendered_amount`), dans la devise reçue, pas
-        `amount`, qui est exprimé dans la devise de la FACTURE. Le Z du
-        back-office imprimait « Espèces 739.13 » - sans symbole, et en
-        dollars - pour un tiroir qui avait reçu 1 700 000 FC (vu le
-        2026-11-20). Le terminal ventilait déjà ainsi.
-        """
-        from django.db.models import Sum
-        from django.db.models.functions import Coalesce
-
-        principale = obj.organization.currency or 'CDF'
-        payments = Payment.objects.filter(
-            sale__session=obj,
-            status='completed'
-        ).values('payment_method__name', 'currency').annotate(
-            total=Sum(Coalesce('tendered_amount', 'amount'))
-        ).order_by('payment_method__name', 'currency')
-
-        return [
-            {
-                'method': p['payment_method__name'],
-                'currency': p['currency'] or principale,
-                'total': str(p['total']),
-            }
-            for p in payments
-        ]
-
-
-class CurrencyAmountSerializer(serializers.Serializer):
-    """Couple (devise, montant) pour les saisies multi-devise de caisse."""
-    currency = serializers.CharField(max_length=3)
-    amount = serializers.DecimalField(max_digits=15, decimal_places=2)
-
-
-class RegisterSessionOpenSerializer(serializers.Serializer):
-    """
-    Ouverture de session.
-
-    Le solde d'ouverture est hérité automatiquement, PAR DEVISE, de la dernière
-    session fermée sur cette caisse (ou 0). `opening_balances` permet de surcharger
-    les fonds d'ouverture par devise (ex. [{"currency": "USD", "amount": 20}]).
-
-    `opening_balance` est le SCALAIRE, appliqué à la devise principale : c'est
-    ce qu'un formulaire mono-devise envoie, et le terminal n'en envoie pas
-    d'autre. Même compatibilité que `counted_balance` à la clôture, et même
-    ordre de composition : le scalaire d'abord, la ventilation ensuite.
-    """
-
-    register = serializers.UUIDField()
-    opening_balance = serializers.DecimalField(
-        max_digits=15, decimal_places=2, required=False, allow_null=True,
-    )
-    opening_balances = CurrencyAmountSerializer(many=True, required=False)
-
-
-class RegisterSessionCloseSerializer(serializers.Serializer):
-    """
-    Fermeture de session avec comptage manuel optionnel, PAR DEVISE.
-
-    - `counted_balances` : comptage réel par devise (ex. [{"currency":"USD","amount":20}]).
-    - `counted_balance` : compat mono-devise (appliqué à la devise principale).
-    - `notes` : obligatoire si un écart est non nul dans une devise.
-    """
-
-    counted_balance = serializers.DecimalField(
-        max_digits=15,
-        decimal_places=2,
-        required=False,
-        allow_null=True,
-    )
-    counted_balances = CurrencyAmountSerializer(many=True, required=False)
-    notes = serializers.CharField(
-        required=False,
-        allow_blank=True,
-        max_length=2000,
-        default='',
-    )
 
 
 # =============================================================================
@@ -807,7 +534,6 @@ class SaleDetailSerializer(serializers.ModelSerializer):
     customer_name = serializers.CharField(source='customer.name', read_only=True)
     customer_phone = serializers.CharField(source='customer.phone', read_only=True)
     sold_by_name = serializers.CharField(source='sold_by.full_name', read_only=True)
-    register_name = serializers.CharField(source='register.name', read_only=True)
     warehouse_name = serializers.CharField(source='warehouse.name', read_only=True)
     
     items = SaleItemSerializer(many=True, read_only=True)
@@ -827,7 +553,6 @@ class SaleDetailSerializer(serializers.ModelSerializer):
         model = Sale
         fields = [
             'id', 'reference',
-            'session', 'register', 'register_name',
             'warehouse', 'warehouse_name',
             'customer', 'customer_name', 'customer_phone',
             'sale_type', 'status', 'price_list',
@@ -1023,7 +748,7 @@ class SaleUpdateSerializer(SaleDetailSerializer):
     class Meta(SaleDetailSerializer.Meta):
         read_only_fields = [
             'id', 'reference',
-            'session', 'register', 'warehouse',
+            'warehouse',
             'customer', 'sale_type', 'status', 'price_list',
             'subtotal', 'tax_amount', 'discount_amount', 'discount_percentage',
             'loyalty_redemption_amount', 'total',
@@ -1146,7 +871,7 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
     class Meta:
         model = Sale
         fields = [
-            'register', 'warehouse', 'customer', 'sale_type', 'price_list',
+            'warehouse', 'customer', 'sale_type', 'price_list',
             'discount_percentage', 'global_discount_amount', 'currency', 'exchange_rate',
             'change_currency',
             'notes', 'internal_notes', 'due_date', 'is_pos',
@@ -1157,7 +882,7 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
         super().__init__(*args, **kwargs)
         from apps.core.serializer_helpers import scope_fk_to_org
         scope_fk_to_org(
-            self, 'customer', 'register', 'warehouse', 'price_list'
+            self, 'customer', 'warehouse', 'price_list'
         )
 
     def validate_discount_percentage(self, value):
@@ -1230,7 +955,6 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
         # Vérifier si des produits sont bloqués par un inventaire en cours
         from apps.inventory.models import InventorySession
         product_ids = [item['product'].id for item in items]
-        request = self.context.get('request')
         # L'entrepôt est TOUJOURS connu ici : `exiger_entrepot_de_la_vente` l'a
         # posé, ou il a refusé. Le repli sur les entrepôts du membre, et la
         # garde du périmètre vide, ne servaient qu'à une vente sans dépôt - le
@@ -1340,7 +1064,7 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
                         # laisserait le vendeur sans solution devant son client.
                         if package_quantity > 0 and available > 0:
                             message += (
-                                f" Vous pouvez vendre ce qu'il reste au détail."
+                                " Vous pouvez vendre ce qu'il reste au détail."
                             )
                         raise serializers.ValidationError({'items': serializers.ErrorDetail(
                             message, code='stock_insuffisant',
@@ -1486,34 +1210,6 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
         validated_data['organization'] = org
         validated_data['sold_by'] = request.user
 
-        # ┌──────────────────────────────────────────────────────────────────────┐
-        # │ LA POSE DE LA SESSION SURVIT, ET SEULS LES REFUS PARTENT.            │
-        # │                                                                      │
-        # │ C'est contre-intuitif : on retire l'obligation, pas l'écriture.      │
-        # │ Un terminal resté sur l'ancienne version imprime son Z depuis SA     │
-        # │ table locale et rattache ses ventes à la session qu'il a ouverte.    │
-        # │ Si le serveur cessait de les rattacher, le tirage lui redescendrait  │
-        # │ des ventes sans session, et son Z du soir annoncerait un tiroir      │
-        # │ SANS ses ventes - un document comptable faux, imprimé et remis.      │
-        # │                                                                      │
-        # │ Elle part avec la colonne, quand le parc est passé.                  │
-        # │                                                                      │
-        # │ ⚠ ON N'ATTACHE QUE SA PROPRE SESSION, ET CE N'EST PLUS UN REFUS.     │
-        # │   Le refus `session_d_un_autre` part - vendre ne demande plus        │
-        # │   rien - mais la CONDITION reste : rattacher la vente d'un gérant    │
-        # │   à la session d'un caissier ferait annoncer au Z de ce caissier     │
-        # │   un excédent qu'il n'a pas encaissé. La vente se fait ; elle        │
-        # │   n'entre simplement dans le tiroir de personne d'autre.             │
-        # └──────────────────────────────────────────────────────────────────────┘
-        if validated_data.get('register'):
-            session = RegisterSession.objects.filter(
-                register=validated_data['register'],
-                status='open',
-                opened_by_id=request.user.id,
-            ).first()
-            if session is not None:
-                validated_data['session'] = session
-
         # Créer la vente
         sale = Sale.objects.create(**validated_data)
         warehouse = sale.warehouse
@@ -1649,7 +1345,7 @@ class SaleCreateSerializer(CagnotteLegacyMixin, serializers.ModelSerializer):
         # règlement peut être dans une devise différente de la facture (le client
         # peut même en cumuler deux). `create_payment` convertit `tendered_amount`
         # (devise du règlement) vers la devise de la vente et remplit `amount`.
-        from .services import create_payment, resolve_change
+        from .services import create_payment
         user = self.context['request'].user
         created_payments = []
         total_paid = Decimal('0.00')
@@ -1911,8 +1607,6 @@ class SaleReturnCreateSerializer(serializers.ModelSerializer):
         Une seule requête groupée : une par ligne ferait autant d'allers-retours
         qu'il y a d'articles dans le panier rendu.
         """
-        from django.db.models import Sum
-
         ids = [item['original_item'].id for item in items]
         # ⚠ L'annotation ne peut PAS s'appeler `total` : `SaleItem` porte déjà
         # un champ de ce nom, et Django refuse la collision par un `ValueError`

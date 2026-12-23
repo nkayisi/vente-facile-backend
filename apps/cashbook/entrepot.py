@@ -2,15 +2,14 @@
 L'entrepôt d'un mouvement de caisse : UNE règle, deux expressions.
 
 Il se DÉRIVAIT, par trois jointures (la vente, la dépense, la session et son
-comptoir). Depuis que la caisse disparaît, il devient une DONNÉE : la colonne
-`CashMovement.warehouse`, posée à la saisie.
+comptoir). La caisse ayant disparu, c'est une DONNÉE : la colonne
+`CashMovement.warehouse`, posée à la saisie. La vente et la dépense restent
+lues APRÈS elle, pour un mouvement ancien que la colonne ne rattacherait pas.
 
-⚠ LES TROIS CHEMINS RESTENT LUS, ET JUSQU'À LA SUPPRESSION DES COLONNES.
-  Un terminal resté sur l'ancienne version continue de vendre et de clôturer
-  pendant toute la transition : il produit des mouvements que seuls les anciens
-  chemins rattachent. Un mouvement sorti du périmètre de son gérant ne se
-  signale par rien - il disparaît, simplement. La colonne passe donc EN TÊTE de
-  la cascade, et les trois branches tombent avec `CashMovement.session`.
+⚠ UN MOUVEMENT SORTI DU PÉRIMÈTRE DE SON GÉRANT NE SE SIGNALE PAR RIEN : il
+  disparaît, simplement. C'est pourquoi la migration qui a retiré la session
+  (`cashbook/0017`) rattache d'abord, par le corps de `0015`, tout mouvement
+  qui n'avait que sa session pour porter un entrepôt.
 
 ⚠ UNE LECTURE S'UNIT, UNE ATTRIBUTION SE CASCADE, ET LES CONFONDRE FAIT COMPTER
   UNE CHARGE DEUX FOIS. Pour savoir ce qu'un membre a le droit de voir, on unit
@@ -26,9 +25,8 @@ from django.db.models import Q, UUIDField
 from django.db.models.functions import Coalesce
 
 #: Les chemins de rattachement, du plus direct au plus ancien.
-#: ⚠ L'ORDRE EST PORTEUR : la colonne d'abord, puis la pièce, puis le tiroir.
-CHEMINS = ('warehouse_id', 'sale__warehouse_id', 'expense__warehouse_id',
-           'session__register__warehouse_id')
+#: ⚠ L'ORDRE EST PORTEUR : la colonne d'abord, puis la pièce.
+CHEMINS = ('warehouse_id', 'sale__warehouse_id', 'expense__warehouse_id')
 
 
 def expression_entrepot() -> Coalesce:
@@ -44,8 +42,6 @@ def entrepot_du_mouvement(mouvement):
         return mouvement.sale.warehouse_id
     if mouvement.expense_id:
         return mouvement.expense.warehouse_id
-    if mouvement.session_id:
-        return mouvement.session.register.warehouse_id
     return None
 
 
@@ -60,12 +56,12 @@ def dans_les_entrepots(ids) -> Q:
 def sans_entrepot() -> Q:
     """Un mouvement que RIEN ne rattache : une opération d'établissement."""
     condition = Q(warehouse__isnull=True)
-    for champ in ('sale', 'expense', 'session'):
+    for champ in ('sale', 'expense'):
         condition &= Q(**{f'{champ}__isnull': True})
     return condition
 
 
-def entrepot_a_la_saisie(links) -> object:
+def entrepot_a_la_saisie(links, organisation=None, utilisateur=None) -> object:
     """
     L'entrepôt à écrire sur un mouvement qu'on crée, depuis ses liens.
 
@@ -75,6 +71,14 @@ def entrepot_a_la_saisie(links) -> object:
       son gérant sans que rien ne le dise. L'appelant qui le SAIT le passe
       explicitement (une saisie manuelle, une dépense payée) ; les autres le
       laissent dériver de la pièce qu'ils rattachent déjà.
+
+    ⚠ SANS PIÈCE, LE DÉPÔT PAR DÉFAUT DE L'AUTEUR. Un recouvrement de dette,
+      une avance, un paiement ou un remboursement fournisseur n'ont ni vente ni
+      dépense : sans dépôt, cette entrée d'espèces ne figurerait dans le
+      comptage de personne, et son auteur compterait un écart de son montant.
+      Avant le retrait de la caisse, la session portait ce dépôt. Un auteur sans
+      dépôt d'action, ou à plusieurs dépôts sans principal, garde `None` : on
+      ne devine pas (voir `entrepot_par_defaut`).
     """
     explicite = links.get('warehouse')
     if explicite is not None:
@@ -83,9 +87,13 @@ def entrepot_a_la_saisie(links) -> object:
         piece = links.get(lien)
         if piece is not None:
             return getattr(piece, 'warehouse', None)
-    session = links.get('session')
-    if session is not None:
-        return getattr(getattr(session, 'register', None), 'warehouse', None)
+    # ⚠ UN `warehouse=None` ÉCRIT PAR L'APPELANT EST UNE RÉPONSE, pas un oubli :
+    #   l'écart d'un comptage sur deux dépôts se pose volontairement sans dépôt.
+    #   Seule une CLÉ ABSENTE appelle le défaut de l'auteur.
+    if 'warehouse' in links:
+        return None
+    if organisation is not None and utilisateur is not None:
+        return entrepot_par_defaut(organisation, utilisateur)
     return None
 
 
@@ -106,6 +114,12 @@ def entrepot_par_defaut(organisation, utilisateur):
     ⚠ ON CHERCHE PARMI LES ENTREPÔTS D'ACTION, JAMAIS DANS TOUTE LA TABLE :
       proposer le principal de l'établissement à un gérant affecté ailleurs
       rattacherait sa saisie à un dépôt qu'il ne voit pas.
+
+    ⚠ UN DÉPÔT DÉSACTIVÉ N'EST JAMAIS UN DÉFAUT : il est fermé à toute
+      opération (`entrepots_ou_vendre` le filtre de la même façon), et les
+      deux clients ne proposent que les dépôts actifs. Le laisser passer
+      rattacherait la pièce à un dépôt que le marchand ne voit plus dans ses
+      listes de saisie.
     """
     from apps.inventory.models import Warehouse
 
@@ -118,7 +132,7 @@ def entrepot_par_defaut(organisation, utilisateur):
     from apps.core.warehouse_scope import entrepots_actionnables
 
     ids = entrepots_actionnables(membership)
-    depots = Warehouse.objects.filter(organization=organisation)
+    depots = Warehouse.objects.filter(organization=organisation, is_active=True)
     if ids is not None:
         depots = depots.filter(id__in=ids)
     depots = list(depots.order_by('-is_default', 'created_at')[:2])

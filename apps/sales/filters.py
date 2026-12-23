@@ -1,5 +1,5 @@
 """
-Filtres des ventes, retours, devis et sessions de caisse.
+Filtres des ventes, retours et devis.
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ LE PÉRIMÈTRE DU RÔLE ET LE FILTRE VOLONTAIRE SONT DEUX CHOSES.              │
@@ -15,14 +15,14 @@ Filtres des ventes, retours, devis et sessions de caisse.
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ UN SEUL NOM DE PARAMÈTRE : `warehouse` ET `user`, PARTOUT.                  │
 │                                                                              │
-│ `sold_by`, `created_by` et `opened_by` restent où ils existaient déjà, pour  │
+│ `sold_by` et `created_by` restent où ils existaient déjà, pour  │
 │ ne rien casser. Mais le nom canonique est `user` : deux noms voudraient dire │
 │ une table de correspondance par écran, donc un écran qui en manquera.        │
 └──────────────────────────────────────────────────────────────────────────────┘
 """
 import django_filters
 
-from .models import Quotation, RegisterSession, Sale, SaleReturn
+from .models import Quotation, Sale, SaleReturn
 
 
 class _StatutsFilter(django_filters.BaseInFilter, django_filters.CharFilter):
@@ -40,7 +40,7 @@ class SaleFilter(django_filters.FilterSet):
 
     class Meta:
         model = Sale
-        fields = ['status', 'sale_type', 'customer', 'register', 'is_pos']
+        fields = ['status', 'sale_type', 'customer', 'is_pos']
 
 
 class SaleReturnFilter(django_filters.FilterSet):
@@ -75,15 +75,3 @@ class QuotationFilter(django_filters.FilterSet):
     class Meta:
         model = Quotation
         fields = ['status', 'customer']
-
-
-class RegisterSessionFilter(django_filters.FilterSet):
-    """Filtres de la liste des sessions de caisse."""
-
-    warehouse = django_filters.UUIDFilter(field_name='register__warehouse_id')
-    user = django_filters.UUIDFilter(field_name='opened_by_id')
-
-    class Meta:
-        model = RegisterSession
-        # `opened_by` est conservé : le back-office l'emploie déjà.
-        fields = ['status', 'register', 'opened_by']

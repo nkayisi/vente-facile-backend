@@ -23,7 +23,7 @@ from rest_framework.test import APITestCase
 from apps.contacts.models import Customer
 from apps.inventory.models import Stock
 from apps.products.models import Product, Unit
-from apps.sales.models import RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 
 
@@ -77,10 +77,6 @@ class _VenteAuPoidsSetup(APITestCase):
             credit_limit=Decimal('1000000'), current_balance=Decimal('0'),
         )
 
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'), status='open',
-        )
         self.client.force_authenticate(user=self.cashier_a)
 
     @property
@@ -91,7 +87,6 @@ class _VenteAuPoidsSetup(APITestCase):
         resp = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id),
                 'warehouse': str(self.warehouse.id),
                 'sale_type': 'credit', 'customer': str(self.client_credit.id),
                 'is_pos': True,
@@ -231,7 +226,6 @@ class RapportDesQuantitesTests(_VenteAuPoidsSetup):
         resp = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id),
                 'warehouse': str(self.warehouse.id),
                 'sale_type': 'retail', 'is_pos': True,
                 'items': [{

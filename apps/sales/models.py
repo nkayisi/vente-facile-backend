@@ -7,200 +7,6 @@ from apps.core.managers import TenantSoftDeleteManager
 from apps.core.clock import maintenant
 
 
-class Register(TenantSoftDeleteModel):
-    """
-    POS cash register/terminal.
-    Each register tracks its own cash flow.
-    """
-    
-    name = models.CharField(max_length=255)
-    code = models.CharField(max_length=50)
-    
-    branch = models.ForeignKey(
-        'organizations.Branch',
-        on_delete=models.CASCADE,
-        related_name='registers'
-    )
-    warehouse = models.ForeignKey(
-        'inventory.Warehouse',
-        on_delete=models.PROTECT,
-        related_name='registers'
-    )
-    
-    is_active = models.BooleanField(default=True)
-    
-    receipt_header = models.TextField(blank=True)
-    receipt_footer = models.TextField(blank=True)
-
-    objects = TenantSoftDeleteManager()
-
-    class Meta:
-        db_table = 'registers'
-        constraints = [
-            models.UniqueConstraint(
-                fields=['organization', 'code'],
-                condition=models.Q(is_deleted=False),
-                name='unique_register_code_per_org'
-            ),
-        ]
-
-    def __str__(self):
-        return f"{self.name} ({self.branch.name})"
-
-
-class RegisterSession(TenantModel):
-    """
-    Cash register session (shift).
-    Tracks opening/closing balances.
-    """
-    
-    class Status(models.TextChoices):
-        OPEN = 'open', 'Ouvert'
-        CLOSED = 'closed', 'Fermé'
-
-    register = models.ForeignKey(
-        Register,
-        on_delete=models.CASCADE,
-        related_name='sessions'
-    )
-    
-    opened_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
-        related_name='opened_sessions'
-    )
-    closed_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='closed_sessions'
-    )
-    
-    status = models.CharField(
-        max_length=10,
-        choices=Status.choices,
-        default=Status.OPEN
-    )
-    
-    opening_balance = models.DecimalField(
-        max_digits=15,
-        decimal_places=2,
-        default=Decimal('0.00')
-    )
-    closing_balance = models.DecimalField(
-        max_digits=15,
-        decimal_places=2,
-        null=True,
-        blank=True
-    )
-    expected_balance = models.DecimalField(
-        max_digits=15,
-        decimal_places=2,
-        null=True,
-        blank=True
-    )
-    counted_balance = models.DecimalField(
-        max_digits=15,
-        decimal_places=2,
-        null=True,
-        blank=True,
-        help_text="Montant réel compté en caisse à la fermeture (saisie manuelle optionnelle)."
-    )
-    difference = models.DecimalField(
-        max_digits=15,
-        decimal_places=2,
-        null=True,
-        blank=True
-    )
-
-    #: Heure de l'ACTE : une caisse ouverte hors ligne garde son heure
-    #: d'ouverture, pas celle de sa poussée. Voir `apps.core.clock`.
-    opened_at = models.DateTimeField(default=maintenant, editable=False)
-    closed_at = models.DateTimeField(null=True, blank=True)
-
-    notes = models.TextField(blank=True)
-
-    class Meta:
-        db_table = 'register_sessions'
-        ordering = ['-opened_at']
-        indexes = [
-            models.Index(fields=['register', 'status']),
-            models.Index(fields=['opened_at']),
-            # Ouverture de session : dernière session fermée d'une caisse
-            # (filter register+status='closed' order_by -closed_at).
-            models.Index(
-                fields=['register', 'status', '-closed_at'],
-                name='regsess_status_closed_idx',
-            ),
-        ]
-        constraints = [
-            # Garantit DB-level qu'une seule session 'open' par caisse à la fois.
-            models.UniqueConstraint(
-                fields=['register'],
-                condition=models.Q(status='open'),
-                name='unique_open_session_per_register',
-            ),
-            # Une personne n'a qu'un tiroir ouvert à la fois : deux sessions
-            # ouvertes par le même caissier feraient deux Z dont aucun ne
-            # correspond à sa journée. Voir `SessionPersonnelleOuverte`.
-            models.UniqueConstraint(
-                fields=['organization', 'opened_by'],
-                condition=models.Q(status='open'),
-                name='unique_open_session_per_user',
-            ),
-        ]
-
-    def __str__(self):
-        return f"Session {self.register.name} - {self.opened_at.date()}"
-
-
-class RegisterSessionCurrencyBalance(TenantModel):
-    """
-    Solde de caisse d'une session, ventilé PAR DEVISE.
-
-    En RDC le tiroir contient physiquement plusieurs devises à la fois (ex. USD
-    et CDF). Chaque ligne suit une devise indépendamment : fonds d'ouverture,
-    attendu (calculé à la clôture), compté (saisie manuelle) et écart. Les champs
-    scalaires de RegisterSession restent renseignés avec la devise principale
-    pour compat ascendante.
-    """
-
-    session = models.ForeignKey(
-        RegisterSession,
-        on_delete=models.CASCADE,
-        related_name='currency_balances'
-    )
-    currency = models.CharField(max_length=3)
-
-    opening_balance = models.DecimalField(
-        max_digits=15, decimal_places=2, default=Decimal('0.00')
-    )
-    expected_balance = models.DecimalField(
-        max_digits=15, decimal_places=2, null=True, blank=True
-    )
-    counted_balance = models.DecimalField(
-        max_digits=15, decimal_places=2, null=True, blank=True,
-        help_text="Montant réel compté dans cette devise à la fermeture."
-    )
-    difference = models.DecimalField(
-        max_digits=15, decimal_places=2, null=True, blank=True
-    )
-
-    class Meta:
-        db_table = 'register_session_currency_balances'
-        ordering = ['currency']
-        constraints = [
-            models.UniqueConstraint(
-                fields=['session', 'currency'],
-                name='unique_session_currency_balance',
-            ),
-        ]
-
-    def __str__(self):
-        return f"{self.session_id} · {self.currency}: {self.expected_balance}"
-
-
 class Sale(TenantSyncableModel):
     """
     Main sale/invoice model.
@@ -222,20 +28,6 @@ class Sale(TenantSyncableModel):
 
     reference = models.CharField(max_length=50, db_index=True)
     
-    session = models.ForeignKey(
-        RegisterSession,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='sales'
-    )
-    register = models.ForeignKey(
-        Register,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='sales'
-    )
     warehouse = models.ForeignKey(
         'inventory.Warehouse',
         on_delete=models.SET_NULL,
@@ -656,7 +448,7 @@ class SaleCurrencyTotal(TenantModel):
     │ Un marchand congolais annonce la farine en francs et le savon importé    │
     │ en dollars, sur le même ticket. Chaque ligne suit sa devise              │
     │ indépendamment ; c'est exactement le motif de `CustomerBalance` pour la  │
-    │ dette, et de `RegisterSessionCurrencyBalance` pour le tiroir.            │
+    │ dette, et des mouvements de caisse pour le tiroir.                       │
     │                                                                          │
     │ ⚠ LES SCALAIRES DE `Sale` RESTENT, et c'est ce qui rend ce modèle        │
     │ tenable. `Sale.total`, `amount_due` et `amount_paid` demeurent la somme  │
@@ -716,8 +508,7 @@ class PaymentMethod(TenantModel):
         CHECK = 'check', 'Chèque'
         CREDIT = 'credit', 'Crédit'
         # Règlement d'une facture par les points de fidélité. Ce n'est pas de
-        # l'argent physique : exclu des mouvements de caisse et du comptage de
-        # clôture de session.
+        # l'argent physique : exclu des mouvements de caisse et du comptage.
         LOYALTY = 'loyalty', 'Points de fidélité'
         # Consommation d'une avance déjà versée par le client. Comme les points,
         # ce n'est pas un encaissement : l'argent est entré au tiroir au moment
@@ -819,8 +610,7 @@ class Payment(TenantModel, SyncableModel):
         related_name='received_payments'
     )
     
-    #: Heure du RÈGLEMENT. Le Z somme par session et non par date, mais le
-    #: reçu du client, lui, porte ce jour-là.
+    #: Heure du RÈGLEMENT : le reçu du client porte ce jour-là.
     paid_at = models.DateTimeField(default=maintenant, editable=False)
     
     notes = models.TextField(blank=True)

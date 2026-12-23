@@ -16,7 +16,6 @@ from decimal import Decimal
 
 from django.db import transaction
 from django.db.models import F
-from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from apps.core.clock import maintenant
@@ -978,9 +977,8 @@ def create_requisition(
     │ création revenait « Réquisition introuvable » - un refus DÉTERMINISTE,   │
     │ donc une quarantaine, pour un geste parfaitement légitime.               │
     │                                                                          │
-    │ C'est le motif de `session_id` sur `open_register_session`, et la même   │
-    │ forme : `**({'id': …} if … else {})`, pour que la vue - qui n'en fournit  │
-    │ aucun - garde l'allocation de la base.                                   │
+    │ La forme : `**({'id': …} if … else {})`, pour que la vue - qui n'en      │
+    │ fournit aucun - garde l'allocation de la base.                           │
     └──────────────────────────────────────────────────────────────────────────┘
     """
     from apps.core.numbering import PREFIX_REQUISITION, allocate_document_number

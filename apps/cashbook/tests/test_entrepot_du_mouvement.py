@@ -1,15 +1,14 @@
 """
-L'entrepôt d'un mouvement : la colonne dit EXACTEMENT ce que la cascade disait.
+L'entrepôt d'un mouvement de caisse : une colonne, puis la pièce qui le porte.
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ C'EST CE QUI AUTORISE À DÉPLOYER LA COLONNE SEULE.                          │
+│ C'EST CE QUI TIENT LE CLOISONNEMENT DU LIVRE DE CAISSE.                     │
 │                                                                              │
-│ Le périmètre du livre de caisse se lisait par trois jointures, dont la      │
-│ SESSION - c'est par elle qu'un apport saisi au comptoir trouvait son dépôt. │
-│ Les caisses disparaissant, ce chemin disparaît : sans colonne, le livre     │
-│ cesserait d'être cloisonné, ce que le retrait des caisses ne doit en aucun  │
-│ cas coûter. La colonne la remplace, et ces tests prouvent qu'elle rend le   │
-│ MÊME ensemble - ligne par ligne, et pas seulement en nombre.                │
+│ Le périmètre du livre se lisait par trois jointures, dont la SESSION - c'est │
+│ par elle qu'un apport saisi au comptoir trouvait son dépôt. La caisse ayant  │
+│ disparu, la colonne `CashMovement.warehouse` la remplace : sans elle, le     │
+│ livre cesserait d'être cloisonné, ce que le retrait des caisses ne doit en   │
+│ aucun cas coûter. Ces tests fixent, ligne par ligne, ce qu'un gérant voit.   │
 └──────────────────────────────────────────────────────────────────────────────┘
 
 ⚠ Le demandeur est un GÉRANT : un propriétaire sort du périmètre en amont et ne
@@ -17,7 +16,6 @@ L'entrepôt d'un mouvement : la colonne dit EXACTEMENT ce que la cascade disait.
 """
 from decimal import Decimal
 
-from django.db.models import Q
 from django.test import TestCase
 from django.utils import timezone
 
@@ -25,37 +23,20 @@ from apps.cashbook.entrepot import (
     dans_les_entrepots,
     entrepot_a_la_saisie,
     entrepot_du_mouvement,
+    entrepot_par_defaut,
     expression_entrepot,
     sans_entrepot,
 )
 from apps.cashbook.models import CashMovement, Expense, ExpenseCategory
 from apps.core.warehouse_scope import LECTURE, TOUT, filter_cash_movement_queryset
 from apps.inventory.models import Warehouse
-from apps.sales.models import RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.sales.tests._helpers import make_org_with_users
 
 D = Decimal
 
 
-def ancienne_disjonction(ids, borne):
-    """
-    Le périmètre TEL QU'IL ÉTAIT avant la colonne, recopié ici exprès.
-
-    ⚠ Il est écrit en dur, et c'est tout l'objet : comparer la nouvelle règle
-      à elle-même ne prouverait rien. Il part avec les trois branches, à la
-      suppression des colonnes.
-    """
-    condition = (
-        Q(sale__warehouse_id__in=ids)
-        | Q(expense__warehouse_id__in=ids)
-        | Q(session__register__warehouse_id__in=ids)
-    )
-    if borne:
-        condition |= Q(sale__isnull=True, expense__isnull=True, session__isnull=True)
-    return condition
-
-
-class LaColonneDitCeQueLaCascadeDisaitTests(TestCase):
+class LeLivreEstCloisonneParEntrepotTests(TestCase):
     def setUp(self):
         self.d = make_org_with_users()
         self.org = self.d['org']
@@ -64,9 +45,6 @@ class LaColonneDitCeQueLaCascadeDisaitTests(TestCase):
         self.ailleurs = Warehouse.objects.create(
             organization=self.org, code='W-AILLEURS', name='Un autre dépôt')
 
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.d['register'],
-            opened_by=self.gerant, status='open', opening_balance=D('0'))
         self.vente = Sale.objects.create(
             organization=self.org, reference='VT-E1', warehouse=self.depot,
             subtotal=D('10'), total=D('10'))
@@ -83,30 +61,14 @@ class LaColonneDitCeQueLaCascadeDisaitTests(TestCase):
         # une règle qui rendrait TOUT passerait la comparaison.
         self.par_vente = self._mvt('MC-E1', sale=self.vente)
         self.par_depense = self._mvt('MC-E2', expense=self.depense)
-        self.par_session = self._mvt('MC-E3', session=self.session)
         self.sans_rien = self._mvt('MC-E4')
         self.hors_perimetre = self._mvt('MC-E5', sale=self.vente_ailleurs)
 
-        # Ce que la migration `cashbook/0015` écrira : exactement la cascade.
-        for mouvement in CashMovement.objects.filter(organization=self.org):
-            CashMovement.objects.filter(pk=mouvement.pk).update(
-                warehouse_id=entrepot_du_mouvement(mouvement))
-
-        # ⚠ LE CAS QUE L'UNION EXISTE POUR COUVRIR, ET SANS LUI CES TESTS
-        #   PASSERAIENT SUR RIEN. Un terminal resté sur l'ancienne version
-        #   continue d'ouvrir des sessions et d'y rattacher ses mouvements :
-        #   ceux-là naissent APRÈS la migration, donc leur colonne est vide, et
-        #   seule la jointure les rattache. Retirer les trois branches les
-        #   ferait disparaître du livre de leur gérant - en silence.
-        self.du_terminal_ancien = self._mvt('MC-ANCIEN', session=self.session)
-        assert CashMovement.objects.get(pk=self.du_terminal_ancien).warehouse_id is None
-
-        # ⚠ ET LE CAS SYMÉTRIQUE : une saisie que SEULE la colonne rattache.
-        #   C'est ce que produira une saisie manuelle quand la session aura
-        #   disparu, et c'est ce qui fait que le croisement Python/SQL croise
-        #   réellement quelque chose : partout ailleurs la colonne ÉGALE la
-        #   cascade, donc retirer l'une ou l'autre ne s'y verrait pas.
+        # ⚠ LE CAS QUE LA COLONNE EXISTE POUR PORTER : une saisie manuelle (un
+        #   apport, un retrait) que ni vente ni dépense ne rattache. Sans
+        #   colonne, elle sortirait du livre de son gérant.
         self.sans_piece = self._mvt('MC-DIRECT', warehouse=self.depot)
+        self.sans_piece_ailleurs = self._mvt('MC-DIRECT-B', warehouse=self.ailleurs)
 
     def _mvt(self, reference, **liens):
         return CashMovement.objects.create(
@@ -121,54 +83,27 @@ class LaColonneDitCeQueLaCascadeDisaitTests(TestCase):
             CashMovement.objects.filter(organization=self.org)
             .filter(condition).values_list('reference', flat=True))
 
-    # ------------------------------------------------------- non-régression
+    # ------------------------------------------------------------ périmètre
 
-    def test_LE_MEME_ENSEMBLE_QU_AVANT(self):
+    def test_la_regle_rend_exactement_ce_que_le_gerant_a_le_droit_de_voir(self):
         """
-        L'invariant qui porte tout ce fichier, et sa borne exacte.
-
-        ⚠ IL VAUT SUR CE QUE LA MIGRATION A TROUVÉ, PAS SUR CE QUI NAÎT APRÈS.
-          Une saisie que SEULE la colonne rattache (`MC-DIRECT`) est un AJOUT
-          délibéré : l'ancienne règle ne la voyait pas, faute de jointure, et
-          c'est précisément le trou que la colonne vient combler. L'écarter
-          ici n'affaiblit rien - `test_une_saisie_directe_est_VUE` l'affirme à
-          part, et une règle qui cesserait de la voir y tomberait.
+        L'invariant qui porte tout ce fichier : l'ensemble EXACT, jamais un
+        compte. Il contient bien quelque chose (une règle qui masquerait tout
+        échouerait ici) et laisse dehors les deux pièces d'un autre dépôt (une
+        règle qui rendrait tout échouerait aussi).
         """
-        ids = [self.depot.id]
-        heritees = CashMovement.objects.filter(organization=self.org).exclude(
-            pk=self.sans_piece)
-        for borne in (False, True):
-            with self.subTest(borne=borne):
-                apres = dans_les_entrepots(ids)
-                if borne:
-                    apres |= sans_entrepot()
-                self.assertEqual(
-                    set(heritees.filter(ancienne_disjonction(ids, borne))
-                        .values_list('reference', flat=True)),
-                    set(heritees.filter(apres).values_list('reference', flat=True)),
-                )
-
-    def test_une_saisie_directe_est_VUE(self):
-        """
-        Le pendant du test précédent : ce que l'ancienne règle ne voyait pas.
-
-        Un apport saisi au comptoir trouvait son dépôt par la SESSION. Celle-ci
-        disparaissant, seule la colonne le rattache - et si elle ne suffisait
-        pas, le gérant perdrait de vue la pièce qu'il vient d'écrire.
-        """
-        self.assertIn('MC-DIRECT', self._refs(dans_les_entrepots([self.depot.id])))
-        self.assertNotIn('MC-DIRECT', self._refs(ancienne_disjonction([self.depot.id], False)))
-
-    def test_et_il_contient_bien_QUELQUE_CHOSE(self):
-        """Deux ensembles vides sont égaux : le test précédent passerait sur rien."""
         self.assertEqual(
             self._refs(dans_les_entrepots([self.depot.id])),
-            {'MC-E1', 'MC-E2', 'MC-E3', 'MC-ANCIEN', 'MC-DIRECT'})
+            {'MC-E1', 'MC-E2', 'MC-DIRECT'})
+
+    def test_un_mouvement_sans_rien_est_une_operation_d_etablissement(self):
+        self.assertEqual(self._refs(sans_entrepot()), {'MC-E4'})
 
     def test_le_depot_d_a_cote_reste_dehors(self):
         """Le contrôle : une règle qui rendrait tout passerait la comparaison."""
-        self.assertNotIn(
-            'MC-E5', self._refs(dans_les_entrepots([self.depot.id])))
+        refs = self._refs(dans_les_entrepots([self.depot.id]))
+        self.assertNotIn('MC-E5', refs)
+        self.assertNotIn('MC-DIRECT-B', refs)
 
     def test_la_vue_rend_le_meme_ensemble_que_la_regle(self):
         membership = self.org.memberships.get(user=self.gerant)
@@ -177,7 +112,7 @@ class LaColonneDitCeQueLaCascadeDisaitTests(TestCase):
                 CashMovement.objects.filter(organization=self.org),
                 membership, nature=LECTURE, etendue=TOUT,
             ).values_list('reference', flat=True))
-        self.assertEqual(vus, {'MC-E1', 'MC-E2', 'MC-E3', 'MC-ANCIEN', 'MC-DIRECT'})
+        self.assertEqual(vus, {'MC-E1', 'MC-E2', 'MC-DIRECT'})
 
     # ------------------------------------------------- les deux expressions
 
@@ -197,14 +132,11 @@ class LaColonneDitCeQueLaCascadeDisaitTests(TestCase):
 
     def test_une_attribution_ne_rend_QU_UN_depot(self):
         """
-        Une dépense de A payée depuis le tiroir de B appartient à A, pas aux
+        Une vente de A saisie avec un dépôt explicite B appartient à B, pas aux
         deux : c'est ce qui empêche la même charge de compter deux fois.
         """
-        autre_session = RegisterSession.objects.create(
-            organization=self.org, register=self.d['register'],
-            opened_by=self.d['owner'], status='closed', opening_balance=D('0'))
         mixte = CashMovement.objects.get(pk=self._mvt(
-            'MC-E6', sale=self.vente_ailleurs, session=autre_session))
+            'MC-E6', sale=self.vente, warehouse=self.ailleurs))
         self.assertEqual(entrepot_du_mouvement(mixte), self.ailleurs.id)
 
     # ------------------------------------------------------- à l'écriture
@@ -222,5 +154,47 @@ class LaColonneDitCeQueLaCascadeDisaitTests(TestCase):
             self.ailleurs)
 
     def test_rien_a_rattacher_rend_rien(self):
-        # Jamais un dépôt inventé : un apport sans pièce est d'établissement.
+        # Jamais un dépôt inventé : sans auteur connu, rien à proposer.
         self.assertIsNone(entrepot_a_la_saisie({}))
+
+    def test_sans_piece_le_depot_par_defaut_de_l_auteur(self):
+        # Un recouvrement de dette, une avance : l'argent entre dans le tiroir
+        # de celui qui l'encaisse, donc dans le dépôt qu'il sert.
+        self.assertEqual(
+            entrepot_a_la_saisie({}, self.org, self.d['owner']), self.depot)
+
+    def test_sans_piece_un_auteur_sans_depot_ne_rattache_rien(self):
+        membership = self.org.memberships.get(user=self.gerant)
+        membership.assigned_warehouses.set([self.depot, self.ailleurs])
+        # Deux dépôts d'action, aucun principal parmi eux : on ne devine pas.
+        Warehouse.objects.filter(id=self.depot.id).update(is_default=False)
+        self.assertIsNone(entrepot_a_la_saisie({}, self.org, self.gerant))
+
+    def test_un_depot_ecrit_comme_AUCUN_n_appelle_pas_le_defaut(self):
+        # L'écart d'un comptage sur deux dépôts : `warehouse=None` est une
+        # réponse de l'appelant, pas un oubli.
+        self.assertIsNone(
+            entrepot_a_la_saisie({'warehouse': None}, self.org, self.d['owner']))
+
+    def test_un_depot_de_piece_l_emporte_sur_le_defaut_de_l_auteur(self):
+        self.assertEqual(
+            entrepot_a_la_saisie({'sale': self.vente_ailleurs}, self.org, self.d['owner']),
+            self.ailleurs)
+
+    # ----------------------------------------------- le dépôt par défaut
+
+    def test_le_defaut_ne_propose_jamais_un_depot_desactive(self):
+        """
+        Le principal fermé ne se propose pas : `entrepots_ou_vendre` le filtre de
+        la même façon, et les deux clients ne proposent que les dépôts actifs.
+        """
+        self.assertEqual(entrepot_par_defaut(self.org, self.d['owner']), self.depot)
+        Warehouse.objects.filter(id=self.depot.id).update(is_active=False)
+        # Il ne reste que « ailleurs », actif et sans principal : l'unique.
+        self.assertEqual(entrepot_par_defaut(self.org, self.d['owner']), self.ailleurs)
+
+    def test_aucun_defaut_quand_tous_les_depots_du_membre_sont_fermes(self):
+        membership = self.org.memberships.get(user=self.gerant)
+        membership.assigned_warehouses.set([self.depot])
+        Warehouse.objects.filter(id=self.depot.id).update(is_active=False)
+        self.assertIsNone(entrepot_par_defaut(self.org, self.gerant))

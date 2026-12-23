@@ -38,7 +38,6 @@ from apps.organizations.models import OrganizationMembership
 from apps.products.models import Product
 from apps.purchases.models import PurchaseReturn, PurchaseReturnItem
 from apps.purchases.services import approuver_retour
-from apps.sales.models import RegisterSession
 from apps.sales.tests._helpers import (
     make_cash_payment_method, make_org_with_users, make_user,
 )
@@ -125,10 +124,6 @@ class VenteTests(_Base):
     def setUp(self):
         super().setUp()
         self.moyen = make_cash_payment_method(self.org)
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.manager,
-            opening_balance=Decimal('0'), status='open',
-        )
 
     def _vendre(self, *quantites):
         self.client.force_authenticate(user=self.manager)
@@ -136,7 +131,7 @@ class VenteTests(_Base):
         return self.client.post(
             VENTES,
             {
-                'register': str(self.register.id), 'warehouse': str(self.warehouse.id),
+                'warehouse': str(self.warehouse.id),
                 'sale_type': 'retail', 'is_pos': True,
                 'items': [
                     {'product': str(self.produit.id), 'quantity': q, 'unit_price': '2000.00'}

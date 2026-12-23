@@ -30,30 +30,30 @@ Périmètre entrepôt d'un membre : ce qu'il peut LIRE, ce qu'il peut FAIRE.
 │                                                                              │
 │ ⚠ ET L'AUTEUR NE FRANCHIT JAMAIS LES ENTREPÔTS. Un membre borné par auteur   │
 │ voit ses propres lignes DANS SES ENTREPÔTS, plus celles qui n'en ont aucun   │
-│ (un mouvement de caisse poussé après la clôture du tiroir n'obtient jamais   │
-│ de session) : les cacher le ferait ressaisir ce qu'il a déjà saisi.          │
+│ (un mouvement de caisse qu'aucun dépôt ne rattache : la pièce d'un           │
+│ établissement) : les cacher le ferait ressaisir ce qu'il a déjà saisi.       │
 └──────────────────────────────────────────────────────────────────────────────┘
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ CE QU'ON PEUT LIRE N'EST PAS CE QU'UNE LISTE MONTRE PAR DÉFAUT (2026-11-16).│
+│ CE QU'ON PEUT LIRE N'EST PAS CE QU'UNE LISTE MONTRE PAR DÉFAUT (2026-11-16). │
 │                                                                              │
 │ Une LISTE (et tout ce qui agrège : rapports, tableau de bord, exports) part  │
 │ du DÉFAUT du membre :                                                        │
 │                                                                              │
-│ - le propriétaire voit tout l'établissement ;                               │
-│ - le gérant et le magasinier, toutes les données de leurs entrepôts ;       │
-│ - le caissier, SES données seulement.                                       │
+│ - le propriétaire voit tout l'établissement ;                                │
+│ - le gérant et le magasinier, toutes les données de leurs entrepôts ;        │
+│ - le caissier, SES données seulement.                                        │
 │                                                                              │
 │ Les deux cases n'élargissent que sur demande EXPLICITE de la requête         │
 │ (l'`Etendue`) : `?warehouse=<id>` ou `?all_warehouses=1` pour la case        │
 │ « Consulter tous les entrepôts », `?user=<id>` ou `?all_users=1` pour le     │
 │ caissier qui a l'une des deux cases. Sans rien de cela, un caissier qui a    │
-│ « Voir tout dans son entrepôt » ne voit que ses ventes, partout - y compris │
+│ « Voir tout dans son entrepôt » ne voit que ses ventes, partout - y compris  │
 │ sur les écrans qui n'ont pas de filtre.                                      │
 │                                                                              │
 │ ⚠ L'OBJET QU'ON OUVRE N'EST PAS UNE LISTE. Une fiche (`get_object`) se       │
 │ cherche dans tout ce qui est LISIBLE (`TOUT`) : un membre qui a élargi sa    │
-│ liste doit pouvoir ouvrir la vente qu'il y voit. Le tirage du terminal lit  │
+│ liste doit pouvoir ouvrir la vente qu'il y voit. Le tirage du terminal lit   │
 │ aussi `TOUT` : c'est le terminal qui applique le défaut sur sa base locale,  │
 │ pour que ses filtres marchent hors ligne.                                    │
 │                                                                              │
@@ -374,28 +374,6 @@ def filter_queryset_by_warehouse_ids(
     )
 
 
-def filter_queryset_by_related_warehouse(
-    queryset: QuerySet,
-    membership: OrganizationMembership,
-    warehouse_field: str,
-    *,
-    include_null: bool = False,
-    nature: str,
-    etendue: Optional[Etendue] = None,
-) -> QuerySet:
-    """
-    Filtre via une relation (``original_sale__warehouse_id``,
-    ``register__warehouse_id``…). ``include_null`` garde les lignes dont la
-    relation est vide (ventes anciennes sans entrepôt).
-    """
-    return _borner_entrepot(
-        queryset,
-        entrepots_du_perimetre(membership, nature, etendue),
-        warehouse_field,
-        include_null=include_null,
-    )
-
-
 def borner_visibilite(
     queryset: QuerySet,
     membership: Optional[OrganizationMembership],
@@ -522,12 +500,10 @@ def filter_cash_movement_queryset(
     Seule exception, celle de l'en-tête : un membre borné par auteur voit ses
     PROPRES mouvements rattachés à rien.
 
-    ⚠ C'EST UNE LECTURE, DONC ELLE UNIT - la colonne `warehouse` ET les trois
-      anciennes jointures. Un terminal resté sur l'ancienne version produit
-      encore des mouvements que seule la session rattache, et une ligne sortie
-      du périmètre de son gérant ne se signale par rien : elle disparaît. Voir
-      `apps/cashbook/entrepot.py`, qui porte la règle et dit quand les trois
-      branches tombent.
+    ⚠ C'EST UNE LECTURE, DONC ELLE UNIT - la colonne `warehouse` ET la vente et
+      la dépense du mouvement. Une ligne sortie du périmètre de son gérant ne
+      se signale par rien : elle disparaît. Voir `apps/cashbook/entrepot.py`,
+      qui porte la règle.
     """
     from apps.cashbook.entrepot import dans_les_entrepots, sans_entrepot
 

@@ -17,25 +17,19 @@ from rest_framework.test import APITestCase
 from apps.contacts.models import Customer
 from apps.inventory.models import Stock
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.settings.models import LoyaltyProgram, CustomerLoyalty
 
 from ._helpers import make_org_with_users, make_cash_payment_method
 
 
 class _BaseSaleFlowTest(APITestCase):
-    """Setup commun : org + users + session ouverte + produit en stock."""
+    """Setup commun : org + users + produit en stock."""
 
     def setUp(self):
         ctx = make_org_with_users()
         self.__dict__.update(ctx)
         self.payment_method = make_cash_payment_method(self.org)
-        # Session ouverte (sinon validate() refuse les ventes POS)
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'),
-            status='open',
-        )
         # Produit avec stock
         self.product = Product.objects.create(
             organization=self.org,
@@ -60,7 +54,6 @@ class _BaseSaleFlowTest(APITestCase):
 
     def _base_sale_payload(self, **overrides):
         payload = {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,

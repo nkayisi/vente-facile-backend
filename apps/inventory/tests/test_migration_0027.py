@@ -22,6 +22,8 @@ TOT = datetime(2026, 1, 1, tzinfo=tz.utc)
 class RepriseDesEntetesTests(MigrationDataTestCase):
     migrate_from = ('inventory', '0026_entete_de_ticket_du_depot')
     migrate_to = ('inventory', '0027_reprendre_les_entetes')
+    # La migration qui retire la caisse (`sales.0029`) en dépend.
+    defaire_les_dependants = True
 
     def preparer(self, apps):
         Organization = apps.get_model('organizations', 'Organization')

@@ -3,7 +3,7 @@ Core services for tenant management and permissions.
 """
 from django.db import transaction
 from rest_framework.serializers import ValidationError
-from guardian.shortcuts import assign_perm, remove_perm, get_perms
+from guardian.shortcuts import assign_perm, remove_perm
 from apps.organizations.models import Organization, OrganizationMembership, Branch
 
 
@@ -17,7 +17,7 @@ class OrganizationService:
     ):
         """
         Create a new organization with the user as owner.
-        Also creates default branch, warehouse, register, payment methods,
+        Also creates default branch, warehouse, payment methods,
         cashbook categories, currency, and trial subscription - l'utilisateur
         peut immédiatement encaisser sans étape de configuration manuelle.
 
@@ -29,7 +29,7 @@ class OrganizationService:
         """
         from django.utils.text import slugify
         from apps.inventory.models import Warehouse
-        from apps.sales.models import PaymentMethod, Register
+        from apps.sales.models import PaymentMethod
         from apps.cashbook.models import IncomeCategory, ExpenseCategory
         from apps.subscriptions.services import SubscriptionService
         from apps.settings.models import Currency, OrganizationCurrency
@@ -69,24 +69,13 @@ class OrganizationService:
             is_active=True
         )
 
-        warehouse = Warehouse.objects.create(
+        Warehouse.objects.create(
             organization=organization,
             name='Entrepôt Principal',
             code='WH-MAIN',
             branch=branch,
             is_default=True,
             is_active=True
-        )
-
-        # Caisse par défaut : sans ce Register, un POS débutant ne peut pas
-        # ouvrir de session ni encaisser (Sale.is_pos exige register/session).
-        Register.objects.create(
-            organization=organization,
-            branch=branch,
-            warehouse=warehouse,
-            name='Caisse Principale',
-            code='REG-MAIN',
-            is_active=True,
         )
 
         default_methods = [
@@ -135,9 +124,8 @@ class OrganizationService:
                 code=exp_code,
                 is_active=True,
             )
-        # Les trois catégories qui ne sont PAS des charges : sans elles, le
-        # marchand range son achat de marchandises ou son retrait dans « Autres
-        # dépenses », qui est une charge, et le bénéfice net les retire.
+        # Les trois catégories qui ne sont PAS des charges (nature dormante
+        # depuis le 2026-12-20, mais elles servent encore à ranger la dépense).
         from apps.cashbook import natures
         for exp_name, exp_code, nature in natures.CATEGORIES_PAR_DEFAUT:
             ExpenseCategory.objects.create(
@@ -367,7 +355,7 @@ class PermissionService:
             'inventory.count', 'inventory.submit', 'inventory.validate', 'inventory.cancel',
             'inventory.print',
             # Ventes
-            'sales.view', 'sales.create', 'sales.manage_registers',
+            'sales.view', 'sales.create',
             'sales.cancel', 'sales.discount',
             'sales.view_all',
             'payment_methods.view', 'payment_methods.manage',
@@ -420,7 +408,7 @@ class PermissionService:
             'inventory.count', 'inventory.submit', 'inventory.validate', 'inventory.cancel',
             'inventory.print',
             # Ventes
-            'sales.view', 'sales.create', 'sales.manage_registers',
+            'sales.view', 'sales.create',
             'sales.cancel', 'sales.discount',
             'sales.view_all',
             'payment_methods.view',
@@ -503,7 +491,7 @@ class PermissionService:
             # consulter SON rapport de caisse (auto-restreint à ses opérations
             # via la visibilité par rôle). Pas d'annulation/suppression.
             # Le caissier soumet sa dépense puis la PAIE une fois approuvée :
-            # les billets sortent de son tiroir, et figurent dans son Z.
+            # les billets sortent de son tiroir, et figurent dans son comptage.
             'cashbook.view', 'cashbook.create_expense', 'cashbook.pay_expense',
             'cashbook.create_movement', 'cashbook.view_reports', 'cashbook.count',
             # Dashboard

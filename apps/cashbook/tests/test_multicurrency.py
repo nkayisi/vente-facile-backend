@@ -12,12 +12,10 @@ Règles vérifiées :
 """
 from decimal import Decimal
 
-from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
 from apps.cashbook.models import CashMovement, Expense, ExpenseCategory
-from apps.sales.models import RegisterSession
 from apps.settings.models import Currency, OrganizationCurrency
 from apps.settings.services import CurrencyService
 
@@ -53,12 +51,6 @@ class _BaseCashbookCurrencyTest(APITestCase):
 
         self.category = ExpenseCategory.objects.create(
             organization=self.org, name='Transport', is_active=True,
-        )
-        # Payer une dépense en espèces exige une caisse ouverte par celui qui
-        # paie : c'est elle qui reçoit la sortie, et le Z qui la compte.
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.owner,
-            opening_balance=Decimal('0'), status='open', opened_at=timezone.now(),
         )
         self.client.force_authenticate(user=self.owner)
 
@@ -262,10 +254,6 @@ class MonoCurrencyRegressionTests(APITestCase):
         CurrencyService.invalidate_cache(self.org)
         self.category = ExpenseCategory.objects.create(
             organization=self.org, name='Loyer', is_active=True,
-        )
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.owner,
-            opening_balance=Decimal('0'), status='open', opened_at=timezone.now(),
         )
         self.client.force_authenticate(user=self.owner)
 

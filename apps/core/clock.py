@@ -2,15 +2,15 @@
 L'HEURE DE L'ACTE, PAS CELLE DE SON ENREGISTREMENT.
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ UNE VENTE ENCAISSÉE HORS LIGNE ÉTAIT DATÉE DU JOUR DE SA POUSSÉE.           │
+│ UNE VENTE ENCAISSÉE HORS LIGNE ÉTAIT DATÉE DU JOUR DE SA POUSSÉE.            │
 │                                                                              │
 │ `Sale.sale_date` était un `auto_now_add` : posé à l'INSERTION serveur, et    │
 │ `occurred_at` n'y arrivait pas. Un marchand resté trois jours sans réseau    │
 │ voyait donc, le jour du retour, trois journées de ventes empilées sur        │
-│ celle-ci. Ses rapports, son chiffre du jour, sa marge, son Z : tout se       │
+│ celle-ci. Ses rapports, son chiffre du jour, sa marge, son comptage : tout se│
 │ rangeait au mauvais quantième, et rien ne le signalait. Le même piège        │
-│ tenait `Payment.paid_at`, `RegisterSession.opened_at`, `SaleReturn           │
-│ .return_date`, et - par `created_at` - le journal des mouvements de stock    │
+│ tenait `Payment.paid_at`, `SaleReturn.return_date`, `StockBatch.received_at`,│
+│ et - par `created_at` - le journal des mouvements de stock                   │
 │ comme les écritures au compte d'un client.                                   │
 │                                                                              │
 │ Le terminal est le SEUL à savoir quand l'argent est entré. Le serveur, lui,  │
@@ -130,8 +130,8 @@ def heure_locale(quand):
     │ caisse du back-office imprimait « 12:28 » une vente faite à 13 h 28, et  │
     │ une sortie de 00 h 32 apparaissait à « 23:32 », plus tard que toute la   │
     │ journée qu'elle ouvre (vu au navigateur le 2026-11-20). Même défaut dans │
-    │ le rapport journalier des statistiques et dans le refus d'ouvrir une    │
-    │ seconde session (« ouverte le 20/11 à 12:23 »).                          │
+    │ le rapport journalier des statistiques et dans les messages de refus     │
+    │ qui citaient une heure (« ouverte le 20/11 à 12:23 »).                   │
     └──────────────────────────────────────────────────────────────────────────┘
 
     Un instant naïf est rendu tel quel : on ne devine pas son fuseau.

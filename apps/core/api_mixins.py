@@ -9,7 +9,6 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from guardian.shortcuts import assign_perm
 
-from apps.organizations.models import Organization
 from apps.core.bulk import bulk_update_rows
 
 
@@ -197,7 +196,7 @@ class WarehouseScopedQuerysetMixin:
     └──────────────────────────────────────────────────────────────────────────┘
 
     - ``warehouse_scope_field`` : champ direct ou relation (``warehouse_id``,
-      ``id``, ``register__warehouse_id``, ``original_sale__warehouse_id``).
+      ``id``, ``original_sale__warehouse_id``).
       ``None`` : la donnée ne porte aucun entrepôt, seul l'auteur borne.
     - ``warehouse_scope_include_null`` : garde les lignes sans entrepôt.
     - ``author_scope_field`` : l'auteur d'une ligne (``sold_by``,

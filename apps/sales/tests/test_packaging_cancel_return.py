@@ -12,7 +12,7 @@ from rest_framework.test import APITestCase
 from apps.inventory.models import Stock, StockMovement
 from apps.inventory.packaging import PackagingService
 from apps.products.models import Product, Unit
-from apps.sales.models import RegisterSession, SaleReturn
+from apps.sales.models import SaleReturn
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 
@@ -39,10 +39,6 @@ class _CancelReturnSetup(ArticlesDisponiblesPartout, APITestCase):
             cost_price=Decimal('400.00'), selling_price=Decimal('600.00'),
             wholesale_price=Decimal('6000.00'),
             is_taxable=False, track_inventory=True, is_active=True,
-        )
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.owner, opening_balance=Decimal('0'), status='open',
         )
         self.client.force_authenticate(user=self.owner)
 
@@ -74,7 +70,6 @@ class _CancelReturnSetup(ArticlesDisponiblesPartout, APITestCase):
         response = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id),
                 'warehouse': str(self.warehouse.id),
                 'sale_type': 'retail', 'is_pos': True,
                 'items': [item],

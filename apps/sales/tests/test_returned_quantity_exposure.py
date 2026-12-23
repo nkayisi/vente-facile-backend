@@ -50,7 +50,7 @@ class _VenteRendue(APITestCase):
         )
         self.sale = Sale.objects.create(
             organization=self.org, reference='VTE-RET-001',
-            warehouse=self.warehouse, register=self.register,
+            warehouse=self.warehouse,
             status='completed', currency='CDF',
             subtotal=Decimal('10000'), total=Decimal('10000'),
             amount_paid=Decimal('10000'),
@@ -185,7 +185,7 @@ class RetoursFiltrablesParVenteTests(_VenteRendue):
         self._retour('2', 'approved')
         autre = Sale.objects.create(
             organization=self.org, reference='VTE-RET-002',
-            warehouse=self.warehouse, register=self.register,
+            warehouse=self.warehouse,
             status='completed', currency='CDF',
             subtotal=Decimal('0'), total=Decimal('0'), amount_paid=Decimal('0'),
             sold_by=self.manager, sale_date=timezone.now(),

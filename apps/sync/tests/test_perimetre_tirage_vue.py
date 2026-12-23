@@ -26,7 +26,7 @@ from rest_framework.test import APITestCase
 from apps.cashbook.models import CashMovement, Expense, ExpenseCategory
 from apps.inventory.models import StockTransfer, Warehouse
 from apps.organizations.models import OrganizationMembership
-from apps.sales.models import Register, RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 from apps.sync.pull import PULL_TABLES, PULL_TABLES_BY_NAME, read_page
 
@@ -43,20 +43,6 @@ class TirageEtVueTests(APITestCase):
         )
         self.membership = OrganizationMembership.objects.get(
             user=self.d['manager'], organization=self.org
-        )
-
-        self.reg_b = Register.objects.create(
-            organization=self.org, branch=self.d['branch'], warehouse=self.wh_b,
-            name='Caisse B', code='CB',
-        )
-        # Une session dans CHAQUE dépôt : le gérant ne doit voir que la sienne.
-        self.sess_a = RegisterSession.objects.create(
-            organization=self.org, register=self.d['register'],
-            opened_by=self.d['manager'], status='open', opening_balance=Decimal('0'),
-        )
-        self.sess_b = RegisterSession.objects.create(
-            organization=self.org, register=self.reg_b,
-            opened_by=self.d['owner'], status='open', opening_balance=Decimal('0'),
         )
 
         def vente(ref, entrepot):
@@ -82,12 +68,12 @@ class TirageEtVueTests(APITestCase):
                 created_by=self.d['manager'], status='approved',
             )
 
-        for ref, session in (('M-A', self.sess_a), ('M-B', self.sess_b), ('M-ORG', None)):
+        for ref, entrepot in (('M-A', self.wh_a), ('M-B', self.wh_b), ('M-ORG', None)):
             CashMovement.objects.create(
                 organization=self.org, reference=ref, direction='in',
                 movement_type='other_in', amount=Decimal('5'), currency='CDF',
                 description=ref, movement_date=timezone.now(),
-                created_by=self.d['manager'], session=session,
+                created_by=self.d['manager'], warehouse=entrepot,
             )
 
         StockTransfer.objects.create(
@@ -133,13 +119,6 @@ class TirageEtVueTests(APITestCase):
         self.assertEqual(tire, self._vue('/api/v1/sales/'))
         self.assertIn('VT-LEGACY', tire)
         self.assertNotIn('VT-B', tire)
-
-    def test_les_sessions_de_caisse(self):
-        """Le tirage les descendait TOUTES."""
-        # ⚠ `read_page` SÉRIALISE : les identifiants y sont des chaînes.
-        tire = self._tirage('register_sessions', champ='id')
-        self.assertNotIn(str(self.sess_b.id), tire)
-        self.assertIn(str(self.sess_a.id), tire)
 
     def test_les_depenses(self):
         tire = self._tirage('expenses')

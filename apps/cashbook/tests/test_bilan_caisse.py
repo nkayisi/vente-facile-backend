@@ -31,7 +31,6 @@ from apps.cashbook.bilan import (
 from apps.cashbook.models import CashMovement, Expense, ExpenseCategory, IncomeCategory
 from apps.inventory.models import Warehouse
 from apps.organizations.models import OrganizationMembership
-from apps.sales.models import Register, RegisterSession
 from apps.sales.tests._helpers import make_org_with_users, make_user
 from apps.settings.models import Currency, OrganizationCurrency
 
@@ -88,11 +87,6 @@ class _MoisDuGerant(APITestCase):
     def setUp(self):
         self.d = make_org_with_users()
         self.org = self.d['org']
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.d['register'],
-            opened_by=self.d['manager'], status='closed',
-            opening_balance=Decimal('0'),
-        )
         self.divers = IncomeCategory.objects.create(organization=self.org, name='Divers')
         self.apport = IncomeCategory.objects.create(organization=self.org, name='Apport')
         self.loyer = ExpenseCategory.objects.create(organization=self.org, name='Loyer')
@@ -124,13 +118,13 @@ class _MoisDuGerant(APITestCase):
         self.client.credentials(HTTP_X_ORGANIZATION_ID=str(self.org.id))
 
     def mvt(self, quand, sens, montant, type_, *, devise='CDF', cat_entree=None,
-            cat_sortie=None, expense=None, session=None, annule=False):
+            cat_sortie=None, expense=None, warehouse=None, annule=False):
         self._n = getattr(self, '_n', 0) + 1
         return CashMovement.objects.create(
             organization=self.org, reference=f'MC-B-{self._n:03d}',
             movement_type=type_, direction=sens, amount=Decimal(montant),
             currency=devise, movement_date=quand, created_by=self.d['manager'],
-            session=session or self.session, income_category=cat_entree,
+            warehouse=warehouse or self.d['warehouse'], income_category=cat_entree,
             expense_category=cat_sortie, expense=expense, is_cancelled=annule,
         )
 
@@ -368,15 +362,7 @@ class BilanTests(_MoisDuGerant):
         depot = Warehouse.objects.create(
             organization=self.org, branch=self.d['branch'], name='Réserve', code='RES',
         )
-        caisse = Register.objects.create(
-            organization=self.org, branch=self.d['branch'], warehouse=depot,
-            name='Caisse réserve', code='C2',
-        )
-        ailleurs = RegisterSession.objects.create(
-            organization=self.org, register=caisse, opened_by=self.d['cashier_b'],
-            status='closed', opening_balance=Decimal('0'),
-        )
-        self.mvt(_le(2026, 10, 3), 'in', '777777', 'sale', session=ailleurs)
+        self.mvt(_le(2026, 10, 3), 'in', '777777', 'sale', warehouse=depot)
         self.assertEqual(self.montants(self.octobre(), 'actif')['Ventes']['CDF'], '4500.00')
 
     def test_une_portee_ou_un_tri_inconnus_sont_refuses(self):

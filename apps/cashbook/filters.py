@@ -2,12 +2,11 @@
 Filtres du livre de caisse.
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ UN MOUVEMENT DE CAISSE N'A PAS D'ENTREPÔT : IL SE DÉRIVE.                   │
+│ L'ENTREPÔT D'UN MOUVEMENT DE CAISSE VIENT DE `apps/cashbook/entrepot.py`.   │
 │                                                                              │
-│ `CashMovement` ne porte aucune colonne `warehouse`. Le serveur le déduit     │
-│ déjà, pour le périmètre du rôle, par trois chemins (`_scope_cash_movements`  │
-│ de `apps/reports/views.py`) : la vente, la dépense, ou la session de caisse  │
-│ et son comptoir. Le filtre volontaire emprunte EXACTEMENT les mêmes.         │
+│ La colonne `CashMovement.warehouse` d'abord, puis la vente et la dépense     │
+│ pour un mouvement ancien que la colonne ne rattacherait pas. Le filtre       │
+│ volontaire emprunte EXACTEMENT les mêmes chemins que le périmètre du rôle.   │
 └──────────────────────────────────────────────────────────────────────────────┘
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -21,7 +20,6 @@ Filtres du livre de caisse.
 └──────────────────────────────────────────────────────────────────────────────┘
 """
 import django_filters
-from django.db.models import Q
 
 from .models import CashMovement, Expense
 

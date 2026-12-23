@@ -17,7 +17,7 @@ from rest_framework.test import APITestCase
 from apps.contacts.models import Customer
 from apps.inventory.models import InventorySession, Stock
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale, SaleReturn
+from apps.sales.models import Sale, SaleReturn
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 
 
@@ -39,10 +39,6 @@ class _Base(APITestCase):
             organization=self.org, name='Client', code='C1', phone='09',
             credit_limit=Decimal('0'),
         )
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.manager,
-            opening_balance=Decimal('0'), status='open',
-        )
         self.client.force_authenticate(user=self.manager)
         self.vente = self._vente()
 
@@ -53,7 +49,7 @@ class _Base(APITestCase):
         r = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id), 'warehouse': str(self.warehouse.id),
+                'warehouse': str(self.warehouse.id),
                 'sale_type': 'credit', 'is_pos': True, 'customer': str(self.acheteur.id),
                 'items': [{'product': str(self.produit.id), 'quantity': '5', 'unit_price': '1000.00'}],
                 'payments': [],

@@ -38,7 +38,6 @@ from apps.reports.exports import (
     TAB_BUILDERS,
     TABS_SANS_RELEVES,
 )
-from apps.reports.views import StatisticsViewSet
 from apps.sales.models import Sale, SaleItem
 from apps.sales.tests._helpers import make_org_with_users
 from apps.settings.models import Currency, OrganizationCurrency
@@ -84,37 +83,27 @@ class _BaseExport(APITestCase):
 
     def _mouvement(self, reference, montant, devise='CDF', sens='in', type_='other_in'):
         """
-        Un mouvement de caisse RATTACHÉ à la session du comptoir.
+        Un mouvement de caisse RATTACHÉ au dépôt du gérant.
 
         ⚠ Ces fixtures créaient des mouvements sans vente, sans dépense et sans
-        session, tout en s'authentifiant en GÉRANT. Elles ne passaient que
-        grâce à une tolérance que `reports/_scope_cash_movements` était seul à
-        porter : le Livre de caisse, lui, ne les a jamais montrés à un gérant.
-        Les rattacher, c'est faire décrire à la fixture ce qu'un gérant voit
-        réellement - et c'est ce qui rend l'assertion significative.
+        dépôt, tout en s'authentifiant en GÉRANT. Un mouvement que rien ne
+        rattache est une opération d'établissement : le Livre de caisse ne la
+        montre pas à un gérant. Les rattacher, c'est faire décrire à la fixture
+        ce qu'un gérant voit réellement - et c'est ce qui rend l'assertion
+        significative.
         """
-        from apps.sales.models import RegisterSession
-
-        session = getattr(self, '_session_caisse', None)
-        if session is None:
-            session = RegisterSession.objects.create(
-                organization=self.org, register=self.register,
-                opened_by=self.manager, status='open',
-                opening_balance=Decimal('0'),
-            )
-            self._session_caisse = session
         return CashMovement.objects.create(
             organization=self.org, movement_type=type_, direction=sens,
             amount=Decimal(montant), currency=devise, reference=reference,
             movement_date=timezone.now(), created_by=self.manager,
-            session=session,
+            warehouse=self.warehouse,
         )
 
     def _vente(self, reference, produit, quantite=1, prix='1000.00', entrepot=None):
         montant = Decimal(prix) * quantite
         vente = Sale.objects.create(
             organization=self.org, reference=reference,
-            warehouse=entrepot or self.warehouse, register=self.register,
+            warehouse=entrepot or self.warehouse,
             status='completed', currency='CDF',
             subtotal=montant, total=montant, amount_paid=montant,
             sold_by=self.manager, sale_date=timezone.now(),
@@ -520,7 +509,7 @@ class ColonnesExplicitesTests(_BaseExport):
         self._mouvement('MVT-OUT', '200.00', sens='out', type_='other_out')
 
         contenu = self._csv('overview')
-        self.assertIn('Période;Entrées;Sorties;Net', contenu)
+        self.assertIn('Période;Entrées;Sorties;Solde de caisse', contenu)
         # Et surtout : plus une seule phrase dans une cellule.
         self.assertNotIn('Détail', contenu)
         self.assertNotIn('· Sorties', contenu)

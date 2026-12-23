@@ -4,19 +4,13 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.pagination import PageNumberPagination
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from django.db.models import (
     Sum,
     Count,
-    Avg,
     F,
     Q,
     DecimalField,
-    ExpressionWrapper,
-    Case,
-    When,
-    Value,
     DateField,
     Prefetch,
 )
@@ -24,7 +18,6 @@ from django.db.models.functions import (
     Cast, Coalesce, TruncDate, TruncWeek, TruncMonth, TruncHour,
 )
 from django.utils import timezone
-from collections import defaultdict
 from datetime import timedelta
 from decimal import Decimal
 
@@ -34,7 +27,6 @@ from apps.core.api_mixins import ActionPaginationMixin, ExportResponseMixin
 from apps.core.api_permissions import IsTenantMember, HasActiveSubscription, HasPermission
 from apps.core.warehouse_scope import (
     LECTURE,
-    auteur_borne,
     borner_visibilite,
     entrepots_du_perimetre,
     etendue_de_la_requete,
@@ -67,10 +59,9 @@ from apps.cashbook.services import (
 )
 
 from . import benefice
-from .models import ReportTemplate, SavedReport, Dashboard
+from .models import ReportTemplate, Dashboard
 from .serializers import (
     ReportTemplateSerializer,
-    SavedReportSerializer,
     DashboardSerializer,
     SalesStatsSerializer,
     SalesByPeriodSerializer,
@@ -572,8 +563,6 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         """
         target_user = membership.user
 
-        money = dict(output_field=DecimalField())
-
         # --- Ventes de l'utilisateur (scopées au périmètre du demandeur) ---
         sales = self._scope_sales(
             Sale.objects.filter(
@@ -905,11 +894,10 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         │ que le serveur sait faire, avec le risque d'additionner deux devises.│
         └──────────────────────────────────────────────────────────────────────┘
 
-        ⚠ LA CAISSE N'A PAS D'ENTREPÔT : ELLE SE DÉRIVE, PAR TROIS CHEMINS.
-        `CashMovement` ne porte aucun entrepôt ; il se déduit de sa vente, de sa
-        dépense, ou de sa session et du comptoir de celle-ci. Les trois chemins
-        et leur ORDRE sont ceux de `filter_cash_movement_queryset` : un
-        quatrième jeu de règles ferait un quatrième solde.
+        ⚠ L'ENTREPÔT D'UN MOUVEMENT DE CAISSE EST UNE COLONNE, lue avant la vente
+        et la dépense du mouvement. Les chemins et leur ORDRE sont ceux de
+        `filter_cash_movement_queryset` : un autre jeu de règles ferait un autre
+        solde.
 
         ⚠ UN MOUVEMENT RATTACHÉ À RIEN N'ENTRE DANS AUCUNE LIGNE, et c'est
         voulu : un apport sans tiroir est une opération d'ÉTABLISSEMENT, comme
@@ -918,11 +906,11 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         dans le TOTAL seulement, et l'écart se lit.
 
         ⚠ UN LECTEUR BORNÉ NE COMPTE QUE CE QUI DÉRIVE DANS SES ENTREPÔTS, charges
-        et caisse. Le périmètre de caisse est un OU des trois chemins : une
-        dépense de A payée au tiroir de B le passe pour un gérant de B, mais elle
-        dérive en A. Sans la borne, elle entrait dans son total et ressortait sous
-        « Sans entrepôt ». Seul un lecteur non borné a donc un écart, et il ne
-        porte que l'établissement.
+        et caisse. Le périmètre de caisse est un OU des chemins : une dépense de A
+        payée par un gérant de B le passe pour lui, mais elle dérive en A. Sans
+        la borne, elle entrait dans son total et ressortait sous « Sans
+        entrepôt ». Seul un lecteur non borné a donc un écart, et il ne porte
+        que l'établissement.
 
         Tout est en devise PRINCIPALE, au taux FIGÉ sur chaque pièce : un
         rapport dont les chiffres d'hier bougent avec le cours n'est pas
@@ -985,22 +973,6 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             self._retours_du_benefice(request, org, start_date, end_date)
         )
 
-        # --- Charges, par entrepôt DÉRIVÉ -------------------------------------
-        # ┌──────────────────────────────────────────────────────────────────┐
-        # │ LE « RÉSULTAT » RETIRAIT TOUTE DÉPENSE, BROUILLON COMPRIS.        │
-        # │                                                                  │
-        # │ Il valait ventes TTC moins TOUTES les dépenses de la période,    │
-        # │ sans filtre de statut et sans le coût des articles vendus : une  │
-        # │ dépense à peine saisie, rejetée ou annulée le faisait baisser.   │
-        # │ C'est ce que les marchands ont vu. Il vaut désormais le bénéfice │
-        # │ NET : brut moins les CHARGES payées (sorties de caisse de nature │
-        # │ « charge »), par l'entrepôt dérivé.                              │
-        # └──────────────────────────────────────────────────────────────────┘
-        motif = self._net_indisponible(request)
-        charges_de = {} if motif else benefice.charges_par_entrepot(
-            self._sorties_du_benefice(request, org, start_date, end_date)
-        )
-
         # --- Caisse, par entrepôt DÉRIVÉ --------------------------------------
         mouvements = self._scope_cash_movements(
             CashMovement.objects.filter(
@@ -1011,8 +983,8 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             ),
             request,
         ).annotate(depot=benefice.depot_derive_expr())
-        # Même borne que les charges : les colonnes Caisse retombent sur la somme
-        # des lignes, et « Sans entrepôt » ne porte que l'établissement.
+        # Les colonnes Caisse retombent sur la somme des lignes, et « Sans
+        # entrepôt » ne porte que l'établissement.
         if wh_ids is not None:
             mouvements = mouvements.filter(depot__in=wh_ids)
         par_caisse = {}
@@ -1058,8 +1030,6 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             entrees = c.get('in', Decimal('0'))
             sorties = c.get('out', Decimal('0'))
             gross = brut_de(v.get('ca_ht'), par_cout.get(wid), retours.par_entrepot.get(wid, {}))
-            ch_total, ch_nombre = charges_de.get(wid, (Decimal('0'), 0))
-            net = None if motif else gross - ch_total
             lignes.append({
                 'warehouse_id': str(wid),
                 'warehouse_name': d['name'],
@@ -1067,19 +1037,22 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 'sales_count': v.get('n', 0),
                 'sales_total': sou(v.get('total')),
                 'gross_profit': gross,
-                'charges_count': None if motif else ch_nombre,
-                'charges_total': None if motif else ch_total,
-                # Les noms d'origine, pour les terminaux en service : ils les
-                # affichent sous « Dépenses » et « Résultat ». Ils valent
-                # désormais les CHARGES payées et le bénéfice NET.
-                'expenses_count': None if motif else ch_nombre,
-                'expenses_total': None if motif else ch_total,
+                # ⚠ DÉPRÉCIÉS (2026-12-20), servis aux seuls terminaux en
+                # service qui les lisent encore sous « Charges payées »,
+                # « Dépenses », « Bénéfice net » et « Résultat ». Une dépense ne
+                # touche plus le bénéfice : ils valent le bénéfice, et zéro
+                # charge. À RETIRER quand la version minimale du terminal est
+                # relevée.
+                'charges_count': 0,
+                'charges_total': Decimal('0'),
+                'expenses_count': 0,
+                'expenses_total': Decimal('0'),
                 'cash_in': sou(entrees),
                 'cash_out': sou(sorties),
                 'cash_net': sou(entrees - sorties),
                 'stock_value': sou(par_stock.get(wid)),
-                'net_profit': net,
-                'result': net,
+                'net_profit': gross,
+                'result': gross,
             })
 
         # Le TOTAL porte aussi ce qui n'est rattaché à aucun dépôt : ventes
@@ -1089,9 +1062,6 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         chiffres = benefice.chiffres_des_ventes(ventes)
         total_ventes = ventes.aggregate(n=Count('id'), total=primary_sum('total'))
         gross_total = benefice.brut(chiffres, retours)['brut']
-        ch_total = sum((t for t, _ in charges_de.values()), Decimal('0'))
-        ch_nombre = sum((n for _, n in charges_de.values()), 0)
-        net_total = None if motif else gross_total - ch_total
         total_caisse = {
             r['direction']: r['total'] or Decimal('0')
             for r in mouvements.values('direction').annotate(total=primary_sum('amount'))
@@ -1103,17 +1073,18 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             'sales_count': total_ventes['n'],
             'sales_total': sou(total_ventes['total']),
             'gross_profit': gross_total,
-            'charges_count': None if motif else ch_nombre,
-            'charges_total': None if motif else ch_total,
-            'expenses_count': None if motif else ch_nombre,
-            'expenses_total': None if motif else ch_total,
+            # DÉPRÉCIÉS, voir les lignes par entrepôt.
+            'charges_count': 0,
+            'charges_total': Decimal('0'),
+            'expenses_count': 0,
+            'expenses_total': Decimal('0'),
             'cash_in': sou(t_in),
             'cash_out': sou(t_out),
             'cash_net': sou(t_in - t_out),
             'stock_value': sou(sum(par_stock.values(), Decimal('0'))),
-            'net_profit': net_total,
-            'result': net_total,
-            'net_profit_unavailable_reason': motif,
+            'net_profit': gross_total,
+            'result': gross_total,
+            'net_profit_unavailable_reason': None,
         }
 
     @action(detail=False, methods=['get'])
@@ -2178,59 +2149,20 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             start_date, end_date,
         )
 
-    def _sorties_du_benefice(self, request, org, start_date, end_date, *, filtre_entrepot=True):
-        """
-        Les sorties de caisse de la fenêtre, au périmètre STRICT du livre de caisse.
-
-        L'entrepôt choisi se lit sur l'entrepôt DÉRIVÉ (vente, dépense, caisse),
-        jamais par un OU des trois chemins : une dépense de A payée au tiroir de
-        B compterait dans les deux. L'utilisateur choisi, lui, ne s'applique
-        pas : une charge n'appartient pas à un vendeur (le net n'est alors pas
-        calculé, voir `_net_indisponible`).
-        """
-        qs = filter_cash_movement_queryset(
-            CashMovement.objects.filter(organization=org),
-            get_membership_for_request(request), nature=LECTURE,
-            etendue=etendue_de_la_requete(request),
-        )
-        qs = benefice.sorties_de_la_fenetre(qs, start_date, end_date)
-        # Un lecteur borné ne compte que les charges qui DÉRIVENT dans ses
-        # entrepôts : une dépense de A payée à son tiroir est une charge de A.
-        lisibles = self._accessible_warehouse_ids(request)
-        if lisibles is not None:
-            qs = benefice.borner_au_depot_derive(qs, lisibles)
-        wid, _ = self._perimetre_voulu(request)
-        if wid and filtre_entrepot:
-            qs = benefice.filtrer_sur_entrepot(qs, wid)
-        return qs
-
-    def _net_indisponible(self, request):
-        """Le motif pour lequel le net ne se calcule pas, ou None."""
-        _, uid = self._perimetre_voulu(request)
-        if uid:
-            return benefice.NET_POUR_UN_VENDEUR
-        membership = get_membership_for_request(request)
-        if membership is not None and auteur_borne(
-            membership, LECTURE, etendue_de_la_requete(request)
-        ):
-            return benefice.NET_SUR_SES_VENTES
-        return None
-
-    def _voit_les_charges_d_etablissement(self, request):
-        """Un rôle borné à ses entrepôts ne voit pas le loyer ni les salaires."""
-        membership = get_membership_for_request(request)
-        return membership is None or entrepots_du_perimetre(
-            membership, LECTURE, etendue_de_la_requete(request)
-        ) is None
-
     def _profit_margins_data(self, request, org, start_date, end_date):
         """
-        Le bénéfice brut et le bénéfice net de la fenêtre, avec leur détail.
+        Le bénéfice de la fenêtre, avec son détail.
 
-        Les noms d'origine (`total_revenue`, `total_cost`, `gross_profit`,
-        `total_expenses`, `net_profit`) gardent leur place pour les terminaux
-        déjà en service, avec leur sens corrigé : CA et coût NETS des retours,
-        `total_expenses` = les seules CHARGES.
+        ┌────────────────────────────────────────────────────────────────────┐
+        │ AUCUNE DÉPENSE NE LE RÉDUIT, JAMAIS (décision du 2026-12-20).       │
+        │ Ce chemin ne lit ni `Expense` ni `CashMovement`.                    │
+        └────────────────────────────────────────────────────────────────────┘
+
+        `total_revenue` et `total_cost` sont NETS des retours. Les champs du
+        net (`net_profit`, `total_expenses`, `charges_*`, `hors_benefice`)
+        restent servis aux terminaux déjà en service, DÉPRÉCIÉS : le net vaut
+        le bénéfice et les charges zéro. À retirer quand la version minimale
+        du terminal est relevée.
         """
         chiffres = benefice.chiffres_des_ventes(
             self._ventes_du_benefice(request, org, start_date, end_date)
@@ -2239,22 +2171,6 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             self._retours_du_benefice(request, org, start_date, end_date)
         )
         b = benefice.brut(chiffres, retours)
-
-        motif = self._net_indisponible(request)
-        # Sans net, aucune charge à lire : les deux requêtes seraient jetées.
-        detail = None if motif else benefice.charges(
-            self._sorties_du_benefice(request, org, start_date, end_date)
-        )
-        charges_total = None if motif else detail['total']
-        n = None if motif else benefice.net(b['brut'], detail['total'], b['ca_net'])
-
-        non_reparties = None
-        wid, _ = self._perimetre_voulu(request)
-        if wid and not motif and self._voit_les_charges_d_etablissement(request):
-            par_depot = benefice.charges_par_entrepot(self._sorties_du_benefice(
-                request, org, start_date, end_date, filtre_entrepot=False,
-            ))
-            non_reparties = par_depot.get(None, (benefice.ZERO, 0))[0]
 
         return {
             'currency': CurrencyService.primary_code(org),
@@ -2269,17 +2185,16 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             'returns_cost_restocked': b['cout_remis'],
             'returns_count': b['nombre_retours'],
             'lines_without_cost': b['lignes_sans_cout'],
-            'total_expenses': charges_total,
-            'charges_count': None if motif else detail['nombre'],
-            'charges_by_category': [] if motif else detail['par_categorie'],
-            'hors_benefice': [] if motif else detail['hors_benefice'],
-            'charges_non_reparties': non_reparties,
-            'charges_etablissement_exclues': (
-                not motif and not self._voit_les_charges_d_etablissement(request)
-            ),
-            'net_profit': None if motif else n['net'],
-            'net_margin_percentage': None if motif else n['marge_nette'],
-            'net_profit_unavailable_reason': motif,
+            # DÉPRÉCIÉS : voir la docstring.
+            'total_expenses': Decimal('0'),
+            'charges_count': 0,
+            'charges_by_category': [],
+            'hors_benefice': [],
+            'charges_non_reparties': None,
+            'charges_etablissement_exclues': False,
+            'net_profit': b['brut'],
+            'net_margin_percentage': b['marge_brute'],
+            'net_profit_unavailable_reason': None,
         }
 
     @action(detail=False, methods=['get'])

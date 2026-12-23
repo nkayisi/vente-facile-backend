@@ -19,24 +19,19 @@ from apps.contacts.models import Customer
 from apps.inventory.models import Stock
 from apps.products.models import Product
 from apps.organizations.models import Organization, OrganizationMembership
-from apps.sales.models import RegisterSession, Sale, PaymentMethod
+from apps.sales.models import Sale, PaymentMethod
 from apps.settings.models import LoyaltyProgram, LoyaltyTransaction
 
 from ._helpers import make_org_with_users, make_cash_payment_method, make_user
 
 
 class _BaseHardeningTest(APITestCase):
-    """Setup commun : org + users + session ouverte + produit + client."""
+    """Setup commun : org + users + produit + client."""
 
     def setUp(self):
         ctx = make_org_with_users()
         self.__dict__.update(ctx)
         self.payment_method = make_cash_payment_method(self.org)
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'),
-            status='open',
-        )
         self.product = Product.objects.create(
             organization=self.org,
             name='Test Product',
@@ -66,7 +61,6 @@ class _BaseHardeningTest(APITestCase):
 
     def _payload(self, **overrides):
         payload = {
-            'register': str(self.register.id),
             'warehouse': str(self.warehouse.id),
             'sale_type': 'retail',
             'is_pos': True,

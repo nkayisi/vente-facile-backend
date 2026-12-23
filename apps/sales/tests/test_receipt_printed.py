@@ -24,7 +24,7 @@ from decimal import Decimal
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from apps.sales.models import RegisterSession, Sale
+from apps.sales.models import Sale
 
 from ._helpers import make_cash_payment_method, make_org_with_users
 
@@ -36,12 +36,8 @@ class MarquerLeRecuImprimeTests(APITestCase):
         ctx = make_org_with_users()
         self.__dict__.update(ctx)
         make_cash_payment_method(self.org)
-        self.session = RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'), status='open',
-        )
         self.vente = Sale.objects.create(
-            organization=self.org, register=self.register, session=self.session,
+            organization=self.org,
             warehouse=self.warehouse, sold_by=self.cashier_a,
             status=Sale.Status.COMPLETED, total=Decimal('2000.00'),
             amount_paid=Decimal('2000.00'),
@@ -87,7 +83,6 @@ class MarquerLeRecuImprimeTests(APITestCase):
         """
         from apps.inventory.models import Warehouse
         from apps.organizations.models import Branch, Organization
-        from apps.sales.models import Register
 
         ailleurs = Organization.objects.create(name='Autre', slug='autre')
         branche = Branch.objects.create(
@@ -96,11 +91,8 @@ class MarquerLeRecuImprimeTests(APITestCase):
         depot = Warehouse.objects.create(
             organization=ailleurs, branch=branche, name='W', code='W', is_default=True,
         )
-        caisse = Register.objects.create(
-            organization=ailleurs, branch=branche, warehouse=depot, name='C', code='C',
-        )
         vente_ailleurs = Sale.objects.create(
-            organization=ailleurs, register=caisse, warehouse=depot,
+            organization=ailleurs, warehouse=depot,
             sold_by=self.cashier_a,
             status=Sale.Status.COMPLETED, total=Decimal('100.00'),
         )

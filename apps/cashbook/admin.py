@@ -2,7 +2,9 @@
 Admin pour le module Livre de Caisse.
 """
 from django.contrib import admin
-from .models import IncomeCategory, ExpenseCategory, Expense, CashMovement
+from .models import (
+    CashCount, CashMovement, Expense, ExpenseCategory, IncomeCategory,
+)
 
 
 @admin.register(IncomeCategory)
@@ -41,3 +43,14 @@ class CashMovementAdmin(admin.ModelAdmin):
     search_fields = ['reference', 'description']
     date_hierarchy = 'movement_date'
     readonly_fields = ['reference', 'created_by', 'cancelled_by']
+
+
+@admin.register(CashCount)
+class CashCountAdmin(admin.ModelAdmin):
+    """Un comptage est une TRACE : on le lit, on ne le réécrit pas."""
+    list_display = ['reference', 'counted_by', 'counted_at', 'adjusted', 'organization']
+    list_filter = ['adjusted', 'organization']
+    search_fields = ['reference']
+    readonly_fields = [
+        'reference', 'organization', 'counted_by', 'counted_at', 'adjusted',
+    ]

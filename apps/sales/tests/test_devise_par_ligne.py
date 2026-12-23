@@ -23,7 +23,7 @@ from rest_framework.test import APITestCase
 from apps.contacts.models import Customer
 from apps.inventory.models import Stock
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale, SaleCurrencyTotal
+from apps.sales.models import Sale
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users
 from apps.settings.models import Currency, OrganizationCurrency
 
@@ -51,10 +51,6 @@ class _DeuxDevisesSetup(APITestCase):
             organization=self.org, code='C-MIX', name='Client deux devises',
             credit_limit=Decimal('10000000'), current_balance=Decimal('0'),
         )
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register,
-            opened_by=self.cashier_a, opening_balance=Decimal('0'), status='open',
-        )
         self.client.force_authenticate(user=self.cashier_a)
 
     def _produit(self, nom, sku, pv):
@@ -76,7 +72,7 @@ class _DeuxDevisesSetup(APITestCase):
 
     def _vendre(self, items, devise_facture=None):
         corps = {
-            'register': str(self.register.id), 'warehouse': str(self.warehouse.id),
+            'warehouse': str(self.warehouse.id),
             'sale_type': 'credit', 'customer': str(self.client_credit.id),
             'is_pos': True, 'items': items, 'payments': [],
         }

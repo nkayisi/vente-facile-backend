@@ -4,8 +4,8 @@ Une heure IMPRIMÉE ou AFFICHÉE est celle du marchand, jamais celle de Greenwic
 Vu au navigateur le 2026-11-20 : le rapport de caisse imprimait « 12:28 » une
 vente faite à 13 h 28 à Kinshasa, et une sortie de 00 h 32 apparaissait à
 « 23:32 », plus tard que toute la journée qu'elle ouvre. Le même défaut tenait
-le rapport journalier des statistiques (`.time()` d'un instant UTC) et le refus
-d'ouvrir une seconde session.
+le rapport journalier des statistiques (`.time()` d'un instant UTC) et les messages
+de refus qui citaient une heure.
 
 Le garde-fou lit les SOURCES : toute ligne qui formate une heure (`%H`) ou
 extrait `.time()` doit passer par `heure_locale` ou `timezone.localtime`.

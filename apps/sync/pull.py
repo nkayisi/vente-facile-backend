@@ -165,7 +165,7 @@ class PullTable:
     author_field: str = None
     #: Règle de périmètre nommée, pour les deux tables qui n'en ont pas de
     #: simple : `'transfer'` (source OU destination) et `'cash_movement'`
-    #: (vente, dépense, ou session). Les deux corps vivent dans
+    #: (vente, dépense, ou entrepôt posé sur le mouvement). Les deux corps vivent dans
     #: `apps.core.warehouse_scope`, partagés avec les vues.
     scope: str = None
     #: Enfants remplacés en bloc avec leur parent. Réservé aux tables sans
@@ -178,11 +178,11 @@ class PullTable:
     #: │ UN ENFANT AJOUTÉ NE DESCEND PAS POUR LES LIGNES DÉJÀ TIRÉES.       │
     #: │                                                                    │
     #: │ Les enfants voyagent DANS la page de leur parent. Un terminal en   │
-    #: │ service a déjà tiré ses sessions de caisse : leur `updated_at` est │
-    #: │ derrière son curseur, et leurs fonds par devise ne descendraient   │
-    #: │ qu'à la prochaine écriture de chaque session - c'est-à-dire jamais │
-    #: │ pour les sessions closes. Monter la révision change le jeton de    │
-    #: │ CETTE table seule : le terminal l'efface et la retire en entier.   │
+    #: │ service a déjà tiré ses parents : leur `updated_at` est derrière   │
+    #: │ son curseur, et le nouvel enfant ne descendrait qu'à la prochaine  │
+    #: │ écriture de chaque parent - c'est-à-dire jamais pour ceux qui ne   │
+    #: │ bougent plus. Monter la révision change le jeton de CETTE table    │
+    #: │ seule : le terminal l'efface et la retire en entier.               │
     #: │                                                                    │
     #: │ ⚠ Pas `SCOPE_RULE_VERSION`, qui ferait re-tirer TOUT le parc (les  │
     #: │ ventes comprises) pour un enfant ajouté à une petite table.        │
@@ -736,16 +736,6 @@ INVENTORY_CHILDREN = (
 #: Lignes d'une réquisition. Elles descendent AVEC elle, comme les lignes de
 #: vente : `RequisitionItem` n'a pas de suppression douce, donc une ligne
 #: retirée resterait à jamais en base locale si elle descendait seule.
-#: Le fonds de caisse PAR DEVISE d'une session (lot L13). Imbriqué dans sa
-#: session : il n'est écrit qu'à l'ouverture et à la clôture, deux actes qui
-#: sauvegardent aussi la session, donc son `updated_at` la fait redescendre.
-#: Sans lui, le terminal ne pouvait ni proposer le fonds hérité d'une devise
-#: secondaire, ni compter cette devise dans l'attendu de clôture.
-SESSION_CHILDREN = (
-    PullChild(name='currency_balances', table='register_session_currency_balances',
-              model='sales.RegisterSessionCurrencyBalance', parent_field='session'),
-)
-
 REQUISITION_CHILDREN = (
     PullChild(name='items', table='requisition_items',
               model='purchases.RequisitionItem', parent_field='requisition'),
@@ -853,13 +843,7 @@ PULL_TABLES = (
     #   second dépôt ne la re-tire pas.
     PullTable('loyalty_transactions', 'settings.LoyaltyTransaction'),
 
-    # -- caisse et ventes
-    PullTable('registers', 'sales.Register', soft_delete=True, warehouse_path='warehouse_id'),
-    # `RegisterSessionViewSet` borne par `register__warehouse_id` : sans cette
-    # ligne, tout terminal détenait les sessions de caisse de l'organisation.
-    PullTable('register_sessions', 'sales.RegisterSession',
-              warehouse_path='register__warehouse_id',
-              children=SESSION_CHILDREN, revision=1),
+    # -- ventes
     # ⚠ `warehouse_include_null` : `SaleViewSet` le porte, donc une vente
     # ancienne sans entrepôt est visible au back-office. Sans lui ici, elle
     # était introuvable sur le terminal qui l'avait peut-être encaissée.

@@ -57,7 +57,6 @@ class CreditLimitTests(_CreditBaseTest):
         resp = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id),
                 'warehouse': str(self.warehouse.id),
                 'sale_type': 'credit',
                 'is_pos': True,
@@ -97,7 +96,6 @@ class AllowCreditTests(_CreditBaseTest):
         resp = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id),
                 'warehouse': str(self.warehouse.id),
                 'sale_type': 'credit',
                 'is_pos': True,
@@ -129,7 +127,6 @@ class AllowCreditTests(_CreditBaseTest):
         resp = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(self.register.id),
                 'warehouse': str(self.warehouse.id),
                 'sale_type': 'retail',
                 'is_pos': True,

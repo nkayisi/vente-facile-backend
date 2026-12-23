@@ -61,7 +61,6 @@ PERMISSION_CATALOG = frozenset(
         "sale_returns.view",
         "sales.cancel",
         "sales.create",
-        "sales.manage_registers",
         "sales.discount",
         "sales.view",
         "sales.view_all",

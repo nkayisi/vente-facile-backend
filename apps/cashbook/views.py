@@ -208,8 +208,8 @@ class ExpenseCategoryViewSet(TenantViewSetMixin, viewsets.ModelViewSet):
 
         `CashMovement.expense_category` est en `SET_NULL` : supprimer la
         catégorie viderait la rubrique de chaque sortie manuelle qui la porte,
-        et ces sorties quitteraient le bénéfice net (une sortie sans catégorie
-        n'est pas une charge) sans que personne ne le décide. Les dépenses, elles,
+        et ces sorties perdraient leur classement dans le bilan de caisse sans
+        que personne ne le décide. Les dépenses, elles,
         sont déjà protégées par `PROTECT`, que le gestionnaire d'exceptions rend
         en 409.
         """
@@ -395,7 +395,7 @@ class ExpenseViewSet(
     # │ rejouer aurait demandé de les réécrire. Le CONTRAT DE RÉPONSE ne     │
     # │ bouge pas - `{'detail': ...}` en 400, la fiche détaillée en 200 - le │
     # │ back-office y branchant déjà ses messages. `code` s'y ajoute : c'est │
-    # │ sur lui qu'un écran dit quoi faire (« ouvrez votre caisse »).        │
+    # │ sur lui qu'un écran dit quoi faire de ce refus.                      │
     # └──────────────────────────────────────────────────────────────────────┘
 
     def _transition(self, fonction, *args, **kwargs):

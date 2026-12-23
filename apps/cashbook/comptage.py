@@ -89,24 +89,73 @@ def entrepots_du_comptage(membership, demandes):
       depuis un terminal portent le même périmètre. Recopier ce corps dans le
       gestionnaire le ferait diverger du jour où la règle d'affectation bouge.
 
-    Rien de demandé : tous ses dépôts d'action. C'est le cas ordinaire, et
-    celui d'un vendeur affecté à un seul dépôt, qui n'a rien à choisir.
+    Rien de demandé : tous ses dépôts d'action ACTIFS. C'est le cas ordinaire,
+    et celui d'un vendeur affecté à un seul dépôt, qui n'a rien à choisir.
+
+    ┌──────────────────────────────────────────────────────────────────────────┐
+    │ LE PROPRIÉTAIRE COMPTE SUR TOUS LES DÉPÔTS ACTIFS DE L'ÉTABLISSEMENT.    │
+    │                                                                          │
+    │ `entrepots_actionnables` rend `None` pour lui : « aucune restriction »,  │
+    │ jamais « aucun dépôt ». Rendu tel quel au calcul de l'attendu, où une    │
+    │ liste vide signifie « hors dépôt », il faisait ignorer au propriétaire   │
+    │ toutes ses ventes rattachées à un dépôt, donc proposer puis inscrire un  │
+    │ écart faux. Il reçoit la liste EXPLICITE, celle que les deux clients lui │
+    │ envoient et que le comptage fige.                                        │
+    │                                                                          │
+    │ Un mouvement sans dépôt (une opération d'établissement) n'entre dans     │
+    │ aucun tiroir : pour le compter, on demande `warehouses: []`.             │
+    └──────────────────────────────────────────────────────────────────────────┘
+
+    ⚠ LE DÉFAUT EXCLUT LES DÉPÔTS DÉSACTIVÉS, comme `actionnables` des clients
+      (« affectés ET actifs ») : un dépôt fermé n'est plus un tiroir qu'on sert.
+      Un dépôt DEMANDÉ explicitement reste honoré s'il est à soi, pour relire un
+      passé.
+
+    ⚠ UN DÉPÔT DEMANDÉ PAR LE PROPRIÉTAIRE DOIT ÊTRE DE L'ÉTABLISSEMENT : sans
+      borne, un identifiant d'une autre organisation se retrouverait figé sur
+      le comptage.
     """
     from apps.core.warehouse_scope import entrepots_actionnables
+    from apps.inventory.models import Warehouse
 
     siens = entrepots_actionnables(membership)
+    de_l_etablissement = Warehouse.objects.filter(
+        organization_id=membership.organization_id
+    )
     if demandes is None:
-        # `None` veut dire « aucune borne » : le propriétaire compte sur tout
-        # l'établissement, et le comptage ne nomme alors aucun dépôt.
-        return [] if siens is None else list(siens)
+        actifs = de_l_etablissement.filter(is_active=True)
+        if siens is not None:
+            actifs = actifs.filter(id__in=siens)
+        return list(actifs.order_by('created_at').values_list('id', flat=True))
+
+    demandes = [str(d) for d in demandes]
     if siens is not None:
         autorises = {str(d) for d in siens}
-        hors = [str(d) for d in demandes if str(d) not in autorises]
-        if hors:
-            raise ValidationError({'warehouses': ErrorDetail(
-                ENTREPOT_HORS_PERIMETRE, code='entrepot_hors_perimetre',
-            )})
-    return list(demandes)
+    else:
+        autorises = {
+            str(i)
+            for i in de_l_etablissement.filter(id__in=_uuids_lisibles(demandes))
+            .values_list('id', flat=True)
+        }
+    hors = [d for d in demandes if d not in autorises]
+    if hors:
+        raise ValidationError({'warehouses': ErrorDetail(
+            ENTREPOT_HORS_PERIMETRE, code='entrepot_hors_perimetre',
+        )})
+    return demandes
+
+
+def _uuids_lisibles(valeurs):
+    """Les valeurs qui sont des UUID : une autre sera refusée comme hors périmètre."""
+    from uuid import UUID
+
+    lisibles = []
+    for valeur in valeurs:
+        try:
+            lisibles.append(UUID(str(valeur)))
+        except ValueError:
+            continue
+    return lisibles
 
 
 def q_especes() -> Q:
@@ -116,8 +165,7 @@ def q_especes() -> Q:
     ⚠ `payment_method` ABSENT VAUT ESPÈCES, et ce n'est pas une tolérance :
       c'est la convention du tiroir depuis l'origine (la sortie d'une dépense
       payée en liquide n'a jamais porté de moyen). La lire comme « hors
-      caisse » ferait sortir l'argent sans qu'aucun comptage ne le voie. C'est
-      la règle de `_est_en_especes` et celle de l'attendu du Z.
+      caisse » ferait sortir l'argent sans qu'aucun comptage ne le voie.
     """
     from apps.sales.models import PaymentMethod
 
@@ -160,9 +208,9 @@ def attendu(organization, auteur, entrepots) -> dict:
     │ LES ENTRÉES VIENNENT DES MOUVEMENTS, PLUS DES `Payment`.                │
     │                                                                          │
     │ L'attendu du Z lisait `Payment.tendered_amount` parce qu'il ne savait    │
-    │ joindre que `sale__session`. Or `record_sale_payment_income` écrit déjà  │
-    │ ce montant remis, dans la devise du BILLET : un seul passage suffit, et  │
-    │ il est plus juste - il voit aussi les apports de fonds, les              │
+    │ joindre que les ventes d'une session. Or `record_sale_payment_income`    │
+    │ écrit déjà ce montant remis, dans la devise du BILLET : un seul passage  │
+    │ suffit, et il est plus juste - il voit aussi les apports de fonds, les   │
     │ recouvrements de créances et tout ce qui entre physiquement au tiroir,   │
     │ que l'ancien attendu ignorait.                                           │
     └──────────────────────────────────────────────────────────────────────────┘

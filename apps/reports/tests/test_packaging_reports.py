@@ -52,7 +52,7 @@ class _PackagingReportSetup(APITestCase):
 
         sale = Sale.objects.create(
             organization=self.org, reference=reference,
-            warehouse=self.warehouse, register=self.register,
+            warehouse=self.warehouse,
             status='completed', currency='CDF',
             subtotal=subtotal, discount_amount=discount,
             total=subtotal - discount, amount_paid=subtotal - discount,
@@ -208,7 +208,7 @@ class QuantitesLisiblesTests(_PackagingReportSetup):
         )
         sale = Sale.objects.create(
             organization=self.org, reference='VTE-S-1',
-            warehouse=self.warehouse, register=self.register,
+            warehouse=self.warehouse,
             status='completed', currency='CDF',
             subtotal=Decimal('7200.00'), total=Decimal('7200.00'),
             amount_paid=Decimal('7200.00'),

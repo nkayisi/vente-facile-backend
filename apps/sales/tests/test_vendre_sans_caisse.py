@@ -1,10 +1,10 @@
 """
 Vendre ne demande plus d'ouvrir une caisse, et l'entrepôt vient du vendeur.
 
-⚠ CE FICHIER TIENT LA GARANTIE DE LA TRANSITION. Un terminal resté sur
-  l'ancienne version envoie encore `register` et imprime son Z depuis sa table
-  locale : si le serveur cessait de rattacher la session, son tiroir du soir
-  s'annoncerait SANS ses ventes. Les refus partent, le rattachement reste.
+⚠ LA CAISSE N'EXISTE PLUS (C7). Un terminal resté sur une ancienne version
+  envoie encore `register` dans le corps d'une vente : le serveur l'ignore, la
+  vente passe, et son entrepôt vient du vendeur. C'est ce que tient la dernière
+  classe de ce fichier.
 """
 from decimal import Decimal
 
@@ -15,7 +15,7 @@ from apps.inventory.models import Warehouse
 from apps.inventory.tests._assortiment import ArticlesDisponiblesPartout
 from apps.organizations.models import OrganizationMembership
 from apps.products.models import Product
-from apps.sales.models import RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.sales.tests._helpers import make_cash_payment_method, make_org_with_users, make_user
 
 
@@ -35,7 +35,7 @@ class _Comptoir(ArticlesDisponiblesPartout, APITestCase):
         return {'HTTP_X_ORGANIZATION_ID': str(self.org.id)}
 
     def _vendre(self, utilisateur, **corps):
-        """Une vente de comptoir, sans rien ouvrir : ni caisse, ni session."""
+        """Une vente de comptoir, sans rien ouvrir."""
         self.client.force_authenticate(user=utilisateur)
         charge = {
             'is_pos': True,
@@ -62,13 +62,10 @@ class _Comptoir(ArticlesDisponiblesPartout, APITestCase):
 
 class VendreSansRienOuvrirTests(_Comptoir):
 
-    def test_un_caissier_vend_sans_caisse_ni_session(self):
-        """Le refus « Une caisse est obligatoire pour une vente POS » est levé."""
+    def test_un_caissier_vend_sans_rien_ouvrir(self):
         reponse = self._vendre(self.cashier_a)
         self.assertEqual(reponse.status_code, status.HTTP_201_CREATED, reponse.data)
         vente = Sale.objects.get(id=reponse.data['id'])
-        self.assertIsNone(vente.register_id)
-        self.assertIsNone(vente.session_id)
         # L'entrepôt vient du vendeur : son unique dépôt.
         self.assertEqual(vente.warehouse_id, self.warehouse.id)
 
@@ -153,38 +150,17 @@ class LEntrepotNeSeDevineJamaisTests(_Comptoir):
 
 class ToleranceDUnTerminalAncienTests(_Comptoir):
     """
-    Un terminal 3.1.0 envoie `register` et compte sur le rattachement de sa
-    session : son Z du soir se tire de là.
+    Un terminal 3.1.0 envoie `register` (et parfois `session`) : ces clés
+    n'ont plus de champ, DRF les ignore, et la vente passe sans rien refuser.
     """
 
-    def test_sa_session_reste_rattachee(self):
-        session = RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.cashier_a,
-            opening_balance=Decimal('0'), status='open',
+    def test_une_caisse_envoyee_par_un_ancien_terminal_est_ignoree(self):
+        reponse = self._vendre(
+            self.cashier_a, register=str(self.warehouse.id), session=str(self.warehouse.id),
         )
-        reponse = self._vendre(self.cashier_a, register=str(self.register.id))
         self.assertEqual(reponse.status_code, status.HTTP_201_CREATED, reponse.data)
         vente = Sale.objects.get(id=reponse.data['id'])
-        self.assertEqual(vente.session_id, session.id)
-        self.assertEqual(vente.register_id, self.register.id)
-
-    def test_une_caisse_sans_session_ouverte_ne_refuse_plus(self):
-        """Le refus « Aucune session ouverte sur cette caisse » est levé."""
-        reponse = self._vendre(self.cashier_a, register=str(self.register.id))
-        self.assertEqual(reponse.status_code, status.HTTP_201_CREATED, reponse.data)
-        vente = Sale.objects.get(id=reponse.data['id'])
-        self.assertIsNone(vente.session_id)
         self.assertEqual(vente.warehouse_id, self.warehouse.id)
-
-    def test_la_session_d_un_autre_n_est_pas_rattachee(self):
-        """
-        ⚠ Le refus part, la garantie reste : la vente d'un gérant n'entre pas
-          dans le tiroir d'un caissier, dont le Z annoncerait un excédent.
-        """
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register, opened_by=self.cashier_a,
-            opening_balance=Decimal('0'), status='open',
-        )
-        reponse = self._vendre(self.manager, register=str(self.register.id))
-        self.assertEqual(reponse.status_code, status.HTTP_201_CREATED, reponse.data)
-        self.assertIsNone(Sale.objects.get(id=reponse.data['id']).session_id)
+        self.assertFalse(hasattr(vente, 'register_id'))
+        self.assertNotIn('register', reponse.data)
+        self.assertNotIn('session', reponse.data)

@@ -13,7 +13,7 @@ from django.utils import timezone
 from rest_framework import status
 
 from apps.organizations.models import OrganizationMembership
-from apps.sales.models import Register, RegisterSession, Sale
+from apps.sales.models import Sale
 from apps.settings.models import (
     Currency, CustomerLoyalty, LoyaltyProgram, LoyaltyTransaction,
     OrganizationCurrency,
@@ -23,31 +23,12 @@ from .test_debt_flows import _DebtBaseTest
 
 
 class _RapportBaseTest(_DebtBaseTest):
-    def setUp(self):
-        super().setUp()
-        # ⚠ UN SECOND COMPTOIR POUR LE SECOND CAISSIER, et c'est une règle
-        #   SERVEUR qui l'impose : « Cette session a été ouverte par un autre
-        #   utilisateur ». Sans lui, la vente du collègue était refusée en 400
-        #   et le test de périmètre passait pour une raison qui n'était pas la
-        #   sienne - l'assertion sur le 201 est ce qui l'a montré.
-        self.register_b = Register.objects.create(
-            organization=self.org, branch=self.branch, warehouse=self.warehouse,
-            name='Caisse B', code='CB',
-        )
-        RegisterSession.objects.create(
-            organization=self.org, register=self.register_b,
-            opened_by=self.cashier_b, opening_balance=Decimal('0'),
-            status='open',
-        )
-
     def _vente_de(self, qui, unit_price='2000.00'):
         """Une vente à crédit faite PAR `qui`, et dont on exige la création."""
-        comptoir = self.register_b if qui is self.cashier_b else self.register
         self.client.force_authenticate(user=qui)
         r = self.client.post(
             '/api/v1/sales/',
             {
-                'register': str(comptoir.id),
                 'warehouse': str(self.warehouse.id),
                 'sale_type': 'credit', 'is_pos': True,
                 'customer': str(self.customer.id),
