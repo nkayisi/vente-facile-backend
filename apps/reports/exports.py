@@ -29,6 +29,7 @@ from decimal import Decimal
 from typing import Any
 
 from apps.core.accord import compte
+from apps.core.finances import voit_finances
 from apps.core.exports import (
     KIND_MEASURE,
     KIND_MONEY,
@@ -149,7 +150,8 @@ WAREHOUSE_COLUMNS = [
     ReportColumn('gross_profit', 'Bénéfice', 26, KIND_MONEY),
     ReportColumn('cash_in', 'Caisse entrées', 26, KIND_MONEY),
     ReportColumn('cash_out', 'Caisse sorties', 26, KIND_MONEY),
-    ReportColumn('stock_value', 'Valeur du stock', 28, KIND_MONEY),
+    ReportColumn('stock_value', 'Valeur d\'achat', 28, KIND_MONEY),
+    ReportColumn('stock_sale_value', 'Valeur de vente', 28, KIND_MONEY),
 ]
 
 DAILY_CASH_COLUMNS = [
@@ -184,9 +186,38 @@ STOCK_COLUMNS = [
     ReportColumn('category_name', 'Catégorie', 30, KIND_TEXT),
     ReportColumn('stock_display', 'Stock', 30, KIND_MEASURE),
     ReportColumn('available_display', 'Disponible', 30, KIND_MEASURE),
-    ReportColumn('stock_value', 'Valeur', 26, KIND_MONEY),
+    ReportColumn('stock_value', 'Valeur d\'achat', 26, KIND_MONEY),
+    ReportColumn('sale_value', 'Valeur de vente', 26, KIND_MONEY),
     ReportColumn('status', 'Statut', 20, KIND_TEXT),
 ]
+
+#: ┌──────────────────────────────────────────────────────────────────────────┐
+#: │ LE BÉNÉFICE ET LA VALEUR DU STOCK : LE PROPRIÉTAIRE SEUL.               │
+#: │                                                                          │
+#: │ Un document est un écran qui voyage : il ne porte rien que son lecteur  │
+#: │ ne lirait pas à l'écran. Hors `finances.view`, ces colonnes sortent du  │
+#: │ tableau, de ses totaux et de la synthèse (`apps/core/finances.py`).      │
+#: └──────────────────────────────────────────────────────────────────────────┘
+COLONNES_FINANCIERES = frozenset({
+    'gross_profit', 'stock_value', 'stock_sale_value', 'sale_value',
+})
+
+#: Les onglets qui ne portent QUE le bénéfice : refusés, pas vidés.
+TABS_FINANCIERS = frozenset({'profits'})
+
+
+def colonnes_pour(ctx, colonnes):
+    """Les colonnes que le lecteur du document a le droit de lire."""
+    if ctx.finances:
+        return list(colonnes)
+    return [c for c in colonnes if c.key not in COLONNES_FINANCIERES]
+
+
+def totaux_pour(ctx, totaux):
+    """Les totaux de colonne, sans ceux d'une colonne retirée."""
+    if ctx.finances:
+        return tuple(totaux)
+    return tuple(t for t in totaux if t not in COLONNES_FINANCIERES)
 
 PROFITS_COLUMNS = [
     ReportColumn('product_name', 'Produit', 46, KIND_TEXT),
@@ -252,6 +283,9 @@ class TabContext:
     period_label: str
     filters: list = field(default_factory=list)
     summary: list = field(default_factory=list)
+    #: Le lecteur porte-t-il `finances.view` ? Faux par défaut : un contexte
+    #: construit sans le dire ne publie ni bénéfice ni valeur de stock.
+    finances: bool = False
 
     def money(self, value) -> str:
         return format_number(value or ZERO, self.decimals)
@@ -285,6 +319,7 @@ def build_tab_context(viewset, request, *, avec_releves: bool = True) -> TabCont
         prev_end=prev_end,
         group_by=request.query_params.get('group_by', 'day'),
         period_label=period_label_for(request),
+        finances=voit_finances(request),
     )
     # Le PÉRIMÈTRE, et il n'est jamais tu : un papier voyage seul, et son
     # lecteur n'a pas la barre de filtres sous les yeux.
@@ -304,7 +339,8 @@ def build_tab_context(viewset, request, *, avec_releves: bool = True) -> TabCont
 
 def build_global_summary(viewset, request, ctx: TabContext) -> list:
     """
-    Les dix relevés globaux, ceux qui restent affichés quel que soit l'onglet.
+    Les relevés globaux, ceux qui restent affichés quel que soit l'onglet : neuf,
+    et onze pour le propriétaire, qui lit aussi les deux valeurs du stock.
 
     ┌──────────────────────────────────────────────────────────────────────────┐
     │ ILS PARTENT AVEC CHAQUE ONGLET.                                          │
@@ -334,7 +370,10 @@ def build_global_summary(viewset, request, ctx: TabContext) -> list:
         ('Solde caisse', ctx.money(cashbook['current_balance'])),
         ('Créances clients', ctx.money(customers['total_receivables'])),
         ('Produits actifs', str(stock['total_products'])),
-        ('Valeur stock', ctx.money(stock['total_stock_value'])),
+        *((
+            ("Valeur du stock (achat)", ctx.money(stock['total_stock_value'])),
+            ('Valeur du stock (vente)', ctx.money(stock['total_stock_sale_value'])),
+        ) if ctx.finances else ()),
         ('Stock bas', str(stock['low_stock_count'])),
         ('Ruptures', str(stock['out_of_stock_count'])),
     ]
@@ -489,10 +528,10 @@ def build_products_spec(viewset, request, ctx: TabContext) -> ReportSpec:
     """Produits : le croisement de trois rubriques."""
     return _spec(
         ctx, onglet='Produits', section='Détails des produits vendus',
-        columns=PRODUCTS_COLUMNS,
+        columns=colonnes_pour(ctx, PRODUCTS_COLUMNS),
         rows=build_product_rows(viewset, request, ctx),
         empty='Aucune donnée pour cette période',
-        totals=('total_revenue', 'stock_value'),
+        totals=totaux_pour(ctx, ('total_revenue', 'stock_value')),
     )
 
 
@@ -553,18 +592,23 @@ def build_warehouse_spec(viewset, request, ctx: TabContext) -> ReportSpec:
     synthese = [
         ('Entrepôts', str(len(lignes))),
         ('Ventes TTC (total)', ctx.money(total['sales_total'])),
-        ('Bénéfice (total)', ctx.money(total['gross_profit'])),
     ]
+    if ctx.finances:
+        synthese.append(('Bénéfice (total)', ctx.money(total['gross_profit'])))
     if ecart:
         synthese.append(("Hors entrepôt (dans le total seul)", ctx.money(ecart)))
     # Le bénéfice a le même écart (ventes sans entrepôt) : sans cette ligne, la
     # colonne « Bénéfice » du tableau et la synthèse donneraient deux totaux.
-    reste = total['gross_profit'] - sum((l.get('gross_profit') or ZERO) for l in lignes)
-    if reste:
-        synthese.append(('Hors entrepôt, bénéfice', ctx.money(reste)))
+    if ctx.finances:
+        reste = total['gross_profit'] - sum((l.get('gross_profit') or ZERO) for l in lignes)
+        if reste:
+            synthese.append(('Hors entrepôt, bénéfice', ctx.money(reste)))
 
-    colonnes = WAREHOUSE_COLUMNS
-    totaux = ('sales_total', 'gross_profit', 'cash_in', 'cash_out', 'stock_value')
+    colonnes = colonnes_pour(ctx, WAREHOUSE_COLUMNS)
+    totaux = totaux_pour(ctx, (
+        'sales_total', 'gross_profit', 'cash_in', 'cash_out',
+        'stock_value', 'stock_sale_value',
+    ))
     return _spec(
         ctx, onglet='Par entrepôt', section='Rapport financier',
         columns=colonnes, rows=lignes,
@@ -591,6 +635,7 @@ def build_stock_spec(viewset, request, ctx: TabContext) -> ReportSpec:
             'stock_display': s['stock_display'],
             'available_display': s['available_display'],
             'stock_value': s['stock_value'],
+            'sale_value': s['sale_value'],
             'status': STOCK_STATUS_LABELS.get(s['status'], 'OK'),
         }
         for s in stocks
@@ -607,9 +652,9 @@ def build_stock_spec(viewset, request, ctx: TabContext) -> ReportSpec:
     ]
     return _spec(
         ctx, onglet='Stock', section='État du stock',
-        columns=STOCK_COLUMNS, rows=rows, extra_summary=extra,
+        columns=colonnes_pour(ctx, STOCK_COLUMNS), rows=rows, extra_summary=extra,
         empty='Aucun produit en stock sur ce périmètre.',
-        totals=('stock_value',),
+        totals=totaux_pour(ctx, ('stock_value', 'sale_value')),
     )
 
 
@@ -841,7 +886,8 @@ def build_product_rows(viewset, request, ctx: TabContext) -> list:
             cle, {'quantity': ZERO, 'value': ZERO, 'display': None, 'lignes': 0}
         )
         agrege['quantity'] += Decimal(str(ligne['current_stock']))
-        agrege['value'] += Decimal(str(ligne['stock_value']))
+        # Nulle hors propriétaire : la colonne est alors retirée du document.
+        agrege['value'] += Decimal(str(ligne['stock_value'] or 0))
         agrege['display'] = ligne['stock_display']
         agrege['lignes'] += 1
 
@@ -931,6 +977,10 @@ def build_tab_spec(viewset, request, tab: str) -> ReportSpec:
         raise ValidationError({
             'tab': "Onglet inconnu. Attendu : " + ', '.join(sorted(TAB_BUILDERS)) + '.',
         })
+    if tab in TABS_FINANCIERS and not voit_finances(request):
+        from rest_framework.exceptions import PermissionDenied
+
+        raise PermissionDenied("Le bénéfice est réservé au propriétaire de l'établissement.")
     ctx = build_tab_context(
         viewset, request, avec_releves=tab not in TABS_SANS_RELEVES
     )

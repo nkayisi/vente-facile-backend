@@ -74,10 +74,22 @@ STOCK_LEVEL_COLUMNS = [
 ]
 
 
+#: Ce qui valorise le stock : le propriétaire seul le lit (`finances.view`).
+COLONNES_DE_VALEUR = frozenset({'unit_cost', 'stock_value', 'sale_value'})
+
+
 def build_stock_levels_report(queryset, organization, *, currency='CDF',
-                              filters_applied=(), group_by_category=True):
+                              filters_applied=(), group_by_category=True,
+                              avec_valeurs=False):
     """
     Rapport de situation des produits, valorisé au coût et au prix de vente.
+
+    ``avec_valeurs`` : le coût unitaire, la valeur d'achat et la valeur de
+    vente (colonnes, totaux et synthèse) n'y figurent que pour le propriétaire.
+    Le défaut est FAUX : un appelant qui oublie le drapeau ne publie rien.
+
+    La valeur de vente suit `Stock.sale_value_expression()`, la règle unique
+    (scellés au prix de gros, vrac au prix de détail).
 
     La valorisation s'appuie sur ``Stock.effective_cost`` (coût moyen pondéré de
     l'entrepôt, replié sur le prix d'achat catalogue si le stock n'a jamais été
@@ -87,10 +99,12 @@ def build_stock_levels_report(queryset, organization, *, currency='CDF',
     ``group_by_category`` trie par catégorie et produit un sous-total par
     catégorie, ce que demande une situation de stock lue par rayon.
     """
+    from .models import Stock
+
     queryset = queryset.select_related(
         'product', 'product__category', 'product__unit',
         'product__packaging_unit', 'warehouse',
-    )
+    ).annotate(_valeur_vente=Stock.sale_value_expression())
     queryset = queryset.order_by(
         'product__category__name', 'product__name', 'warehouse__name',
     ) if group_by_category else queryset.order_by('product__name', 'warehouse__name')
@@ -112,7 +126,7 @@ def build_stock_levels_report(queryset, organization, *, currency='CDF',
             unit_cost = stock.effective_cost
             selling_price = product.selling_price or ZERO
             stock_value = stock.quantity * unit_cost
-            sale_value = stock.quantity * selling_price
+            sale_value = stock._valeur_vente or ZERO
             status = _stock_status(stock)
 
             totals['lines'] += 1
@@ -146,25 +160,44 @@ def build_stock_levels_report(queryset, organization, *, currency='CDF',
     materialized = list(rows())
     decimals = currency_decimals(currency)
 
-    summary = (
+    summary = [
         ('Lignes de stock', str(totals['lines'])),
         ('Quantité totale (unités)', format_quantity(totals['quantity'])),
-        ('Valeur au coût', format_number(totals['stock_value'], decimals)),
-        ('Valeur de vente', format_number(totals['sale_value'], decimals)),
+    ]
+    if avec_valeurs:
+        summary += [
+            ('Valeur au coût', format_number(totals['stock_value'], decimals)),
+            ('Valeur de vente', format_number(totals['sale_value'], decimals)),
+        ]
+    summary += [
         ('En rupture', str(totals['out'])),
         ('Stock bas', str(totals['low'])),
-    )
+    ]
+    colonnes = [
+        c for c in STOCK_LEVEL_COLUMNS
+        if avec_valeurs or c.key not in COLONNES_DE_VALEUR
+    ]
+    if not avec_valeurs:
+        materialized = [
+            {k: v for k, v in ligne.items() if k not in COLONNES_DE_VALEUR}
+            for ligne in materialized
+        ]
 
     return ReportSpec(
         title='Niveau de stock',
         organization=organization,
-        columns=STOCK_LEVEL_COLUMNS,
+        columns=colonnes,
         rows=materialized,
-        subtitle='Situation des produits, valorisée au coût moyen pondéré',
+        subtitle=(
+            'Situation des produits, valorisée au coût moyen pondéré'
+            if avec_valeurs else 'Situation des produits'
+        ),
         filters_applied=filters_applied,
-        summary=summary,
+        summary=tuple(summary),
         group_by='category' if group_by_category else None,
-        group_totals=('quantity', 'stock_value', 'sale_value'),
+        group_totals=(
+            ('quantity', 'stock_value', 'sale_value') if avec_valeurs else ('quantity',)
+        ),
         currency=currency,
         signatures=('Établi par', 'Vérifié par'),
         empty_message='Aucun stock ne correspond aux critères retenus.',

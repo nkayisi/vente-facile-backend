@@ -27,6 +27,7 @@ PERMISSION_CATALOG = frozenset(
         "customers.edit",
         "customers.view",
         "dashboard.view",
+        "finances.view",
         "inventory.cancel",
         "inventory.count",
         "inventory.create",

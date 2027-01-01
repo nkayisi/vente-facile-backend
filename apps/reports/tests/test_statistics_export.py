@@ -36,6 +36,7 @@ from apps.reports.exports import (
     EXPORT_BASENAMES,
     PERIOD_LABELS,
     TAB_BUILDERS,
+    TABS_FINANCIERS,
     TABS_SANS_RELEVES,
 )
 from apps.sales.models import Sale, SaleItem
@@ -150,6 +151,10 @@ class FormatsEtOngletsTests(_BaseExport):
         }
         for tab in ONGLETS:
             params = {'user': str(self.manager.id)} if tab == 'user-activity' else {}
+            # Le bénéfice est réservé au propriétaire (`finances.view`) : son
+            # onglet se tire en propriétaire, les autres en gérant.
+            qui = self.owner if tab in TABS_FINANCIERS else self.manager
+            self.client.force_authenticate(user=qui)
             for fmt, content_type in attendus.items():
                 with self.subTest(tab=tab, format=fmt):
                     reponse = self._export(tab, fmt, **params)
@@ -225,19 +230,38 @@ class SyntheseTests(_BaseExport):
 
     RELEVES = [
         "Chiffre d'affaires", 'Ventes', 'Panier moyen', 'Articles vendus',
-        'Solde caisse', 'Créances clients', 'Produits actifs', 'Valeur stock',
+        'Solde caisse', 'Créances clients', 'Produits actifs',
         'Stock bas', 'Ruptures',
     ]
+    #: La valeur du stock, au prix d'achat et au prix de vente : le
+    #: propriétaire seul (`finances.view`).
+    RELEVES_DU_PROPRIETAIRE = ['Valeur du stock (achat)', 'Valeur du stock (vente)']
 
-    def test_les_dix_releves_partent_avec_chaque_onglet_de_la_fenetre(self):
+    def test_les_releves_partent_avec_chaque_onglet_de_la_fenetre(self):
         produit = self._produit('Eau 50cl', 'EAU-50')
         self._vente('VTE-1', produit, 3)
+
+        for tab in ONGLETS_AVEC_RELEVES:
+            if tab in TABS_FINANCIERS:
+                continue
+            params = {'user': str(self.manager.id)} if tab == 'user-activity' else {}
+            with self.subTest(tab=tab):
+                contenu = self._csv(tab, **params)
+                for releve in self.RELEVES:
+                    self.assertIn(releve, contenu)
+                # Un gérant ne lit AUCUNE valeur du stock, dans aucun document.
+                self.assertNotIn('Valeur du stock', contenu)
+
+    def test_le_proprietaire_lit_aussi_les_deux_valeurs_du_stock(self):
+        produit = self._produit('Eau 50cl', 'EAU-50')
+        self._vente('VTE-1', produit, 3)
+        self.client.force_authenticate(user=self.owner)
 
         for tab in ONGLETS_AVEC_RELEVES:
             params = {'user': str(self.manager.id)} if tab == 'user-activity' else {}
             with self.subTest(tab=tab):
                 contenu = self._csv(tab, **params)
-                for releve in self.RELEVES:
+                for releve in self.RELEVES + self.RELEVES_DU_PROPRIETAIRE:
                     self.assertIn(releve, contenu)
 
     def test_les_creances_NE_portent_PAS_les_releves_de_la_page(self):
@@ -594,6 +618,9 @@ class CartoucheTests(_BaseExport):
         """
         from apps.core.exports import SUMMARY_MAX_PER_ROW
 
+        # Le PROPRIÉTAIRE : c'est lui qui porte le plus de relevés (les deux
+        # valeurs du stock lui sont réservées), donc le cartouche le plus dense.
+        self.client.force_authenticate(user=self.owner)
         reponse = self._export('overview', 'csv')
         releves = [
             l for l in reponse.content.decode('utf-8').splitlines()
@@ -608,7 +635,8 @@ class CartoucheTests(_BaseExport):
 
     RELEVES_ATTENDUS = {
         "Chiffre d'affaires", 'Ventes', 'Panier moyen', 'Articles vendus',
-        'Solde caisse', 'Créances clients', 'Produits actifs', 'Valeur stock',
+        'Solde caisse', 'Créances clients', 'Produits actifs',
+        'Valeur du stock (achat)', 'Valeur du stock (vente)',
         'Stock bas', 'Ruptures',
     }
 

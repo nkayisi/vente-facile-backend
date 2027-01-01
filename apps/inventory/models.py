@@ -311,6 +311,92 @@ class Stock(TenantModel):
 
         return queryset.aggregate(v=Sum(cls.total_value_expression()))['v'] or Decimal('0')
 
+    @staticmethod
+    def sale_value_expression():
+        """
+        La valeur d'UNE ligne de stock au PRIX DE VENTE, en expression de base.
+
+        ┌──────────────────────────────────────────────────────────────────┐
+        │ CE QUE LE STOCK RAPPORTERAIT, CANAL PAR CANAL.                  │
+        │                                                                  │
+        │ - détail seul : quantité × prix de détail ;                      │
+        │ - gros seul : quantité × prix de gros ÷ contenu du contenant ;   │
+        │ - gros et détail : contenants scellés au prix de gros, et le     │
+        │   vrac (quantité − scellés × contenu) au prix de détail.         │
+        │                                                                  │
+        │ Sans prix de gros (ou sans contenu ≥ 2), tout se vend au détail. │
+        └──────────────────────────────────────────────────────────────────┘
+
+        ⚠ Pour un article vendu au détail seul, `wholesale_price` est un prix
+        de gros INDICATIF à la pièce : il n'entre jamais ici.
+        ⚠ Le prix de détail est celui de la variante quand elle en porte un.
+        ⚠ Le catalogue est en devise principale : aucune conversion.
+
+        Le miroir du terminal est `src/data/valorisation.ts`, sur les MÊMES cas
+        (`apps/inventory/tests/test_valeur_de_vente.py`).
+        """
+        from django.db.models import Case, DecimalField, ExpressionWrapper, F, Q, Value, When
+        from django.db.models.functions import Cast, Coalesce
+
+        sortie = DecimalField(max_digits=24, decimal_places=4)
+        detail = Coalesce(
+            F('variant__selling_price'), F('product__selling_price'), Value(Decimal('0')),
+            output_field=sortie,
+        )
+        contenu = Cast(F('product__units_per_package'), sortie)
+        en_gros = Q(product__units_per_package__gte=2, product__wholesale_price__gt=0)
+        return Case(
+            When(
+                en_gros & Q(product__selling_mode='wholesale_only'),
+                then=ExpressionWrapper(
+                    F('quantity') * F('product__wholesale_price') / contenu, output_field=sortie,
+                ),
+            ),
+            When(
+                en_gros & Q(product__selling_mode='wholesale_and_retail'),
+                then=ExpressionWrapper(
+                    F('package_quantity') * F('product__wholesale_price')
+                    + (F('quantity') - F('package_quantity') * contenu) * detail,
+                    output_field=sortie,
+                ),
+            ),
+            default=ExpressionWrapper(F('quantity') * detail, output_field=sortie),
+            output_field=sortie,
+        )
+
+    @classmethod
+    def totaux_valorises(cls, queryset):
+        """
+        La valeur d'un ensemble de stocks au prix d'achat ET au prix de vente,
+        en UN agrégat : `{'achat': Decimal, 'vente': Decimal}`.
+        """
+        from django.db.models import Sum
+
+        sommes = queryset.order_by().aggregate(
+            achat=Sum(cls.total_value_expression()),
+            vente=Sum(cls.sale_value_expression()),
+        )
+        return {
+            'achat': sommes['achat'] or Decimal('0'),
+            'vente': sommes['vente'] or Decimal('0'),
+        }
+
+    @classmethod
+    def valeur_vente_par_entrepot(cls):
+        """`valeur_par_entrepot`, au prix de vente."""
+        from django.db.models import DecimalField, OuterRef, Subquery, Sum, Value
+        from django.db.models.functions import Coalesce
+
+        par_entrepot = (
+            cls.objects.filter(warehouse=OuterRef('pk'))
+            .order_by()
+            .values('warehouse')
+            .annotate(v=Sum(cls.sale_value_expression()))
+            .values('v')
+        )
+        sortie = DecimalField(max_digits=24, decimal_places=4)
+        return Coalesce(Subquery(par_entrepot, output_field=sortie), Value(Decimal('0')), output_field=sortie)
+
     def save(self, *args, **kwargs):
         from django.core.exceptions import ValidationError
 

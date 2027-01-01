@@ -120,7 +120,14 @@ class TopCustomerSerializer(serializers.Serializer):
 class StockStatsSerializer(serializers.Serializer):
     """Statistiques du stock"""
     total_products = serializers.IntegerField()
-    total_stock_value = serializers.DecimalField(max_digits=15, decimal_places=2)
+    # Les deux valeurs du stock, au prix d'achat et au prix de vente : NULLES
+    # pour qui ne porte pas `finances.view` (le propriétaire seul).
+    total_stock_value = serializers.DecimalField(
+        max_digits=15, decimal_places=2, allow_null=True,
+    )
+    total_stock_sale_value = serializers.DecimalField(
+        max_digits=15, decimal_places=2, allow_null=True,
+    )
     low_stock_count = serializers.IntegerField()
     out_of_stock_count = serializers.IntegerField()
     expiring_soon_count = serializers.IntegerField()
@@ -320,8 +327,10 @@ class StockDetailSerializer(serializers.Serializer):
     # la pièce : c'est ce qui dit à l'interface s'il faut lire deux compteurs.
     packaging_factor = serializers.IntegerField(allow_null=True, required=False)
     min_stock_level = serializers.DecimalField(max_digits=15, decimal_places=3, allow_null=True)
+    # Le coût et les deux valeurs : NULS hors propriétaire (`finances.view`).
     cost_price = serializers.DecimalField(max_digits=15, decimal_places=2, allow_null=True)
-    stock_value = serializers.DecimalField(max_digits=15, decimal_places=2)
+    stock_value = serializers.DecimalField(max_digits=15, decimal_places=2, allow_null=True)
+    sale_value = serializers.DecimalField(max_digits=15, decimal_places=2, allow_null=True)
     status = serializers.CharField()
 
 

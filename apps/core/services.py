@@ -278,6 +278,10 @@ class OrganizationService:
 PERMISSIONS_RESERVEES_PROPRIETAIRE = frozenset({
     'warehouses.create',
     'warehouses.delete',
+    # Le bénéfice et la valeur du stock (au prix d'achat comme au prix de
+    # vente) : des chiffres que le propriétaire seul lit. Ni un gérant, ni le
+    # propriétaire lui-même ne peuvent les ouvrir à un autre membre.
+    'finances.view',
 })
 
 
@@ -378,6 +382,9 @@ class PermissionService:
             'cashbook.manage_categories',
             # Dashboard
             'dashboard.view',
+            # Bénéfice et valeur du stock : le propriétaire seul
+            # (`PERMISSIONS_RESERVEES_PROPRIETAIRE`, `apps/core/finances.py`).
+            'finances.view',
             # Paramètres
             'settings.view', 'settings.manage',
         ],

@@ -48,6 +48,7 @@ from .filters import (
     StockMovementFilter, StockTransferFilter,
 )
 from .report_params import build_export_context
+from apps.core.finances import voit_finances
 from .serializers import (
     WarehouseListSerializer, WarehouseDetailSerializer, WarehouseCreateSerializer,
     StockLocationSerializer,
@@ -122,10 +123,15 @@ class WarehouseViewSet(WarehouseScopedQuerysetMixin, TenantViewSetMixin, AuditMi
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        if self.action in ('list', 'retrieve'):
+        if self.action in ('list', 'retrieve') and voit_finances(self.request):
             # ⚠ Une requête pour toute la liste, plus une par entrepôt : la
             # valeur du stock se calculait en hydratant chaque ligne de stock.
-            queryset = queryset.annotate(_valeur_stock=Stock.valeur_par_entrepot())
+            # Les deux sous-requêtes ne sont posées que pour le propriétaire :
+            # un autre membre reçoit ces champs nuls (`apps/core/finances.py`).
+            queryset = queryset.annotate(
+                _valeur_stock=Stock.valeur_par_entrepot(),
+                _valeur_vente=Stock.valeur_vente_par_entrepot(),
+            )
         return queryset
 
     def create(self, request, *args, **kwargs):
@@ -295,15 +301,19 @@ class WarehouseViewSet(WarehouseScopedQuerysetMixin, TenantViewSetMixin, AuditMi
         
         from .assortiment import q_ligne_disponible
 
-        stocks = Stock.objects.filter(q_ligne_disponible(), warehouse=warehouse).select_related('product')
-        
+        stocks = Stock.objects.filter(q_ligne_disponible(), warehouse=warehouse)
+
+        # ⚠ Les deux valeurs passent par `Stock.totaux_valorises`, la règle
+        # unique : ce résumé en recopiait une quatrième, en hydratant chaque
+        # ligne de stock. Le propriétaire seul les lit.
+        valeurs = (
+            Stock.totaux_valorises(stocks) if voit_finances(request) else None
+        )
         summary = {
             'total_products': stocks.values('product').distinct().count(),
             'total_quantity': stocks.aggregate(total=Sum('quantity'))['total'] or 0,
-            'total_value': str(sum(
-                s.quantity * (s.avg_cost if s.avg_cost > 0 else (s.product.cost_price or 0))
-                for s in stocks
-            )),
+            'total_value': str(valeurs['achat']) if valeurs else None,
+            'total_sale_value': str(valeurs['vente']) if valeurs else None,
             'low_stock_count': stocks.filter(
                 quantity__lte=F('product__reorder_point')
             ).count(),
@@ -423,6 +433,8 @@ class StockViewSet(ExportResponseMixin, WarehouseScopedQuerysetMixin, TenantView
         # voisines. Non déclarée, elle répondait 403 à tous les rôles.
         'product_batches': 'stock.view',
         'export': 'stock.view',
+        # Les deux valeurs du périmètre filtré : le propriétaire seul.
+        'valuation': 'finances.view',
         'unpack': 'stock_movements.create',
         # Le corps de `create` répond déjà 405 avec la marche à suivre. Le
         # laisser non déclaré le rendait inatteignable derrière un 403, qui
@@ -457,9 +469,29 @@ class StockViewSet(ExportResponseMixin, WarehouseScopedQuerysetMixin, TenantView
         from .assortiment import q_ligne_disponible
 
         queryset = super().get_queryset()
-        if self.action in ('list', 'export'):
+        if self.action in ('list', 'export', 'valuation'):
             queryset = queryset.filter(q_ligne_disponible())
+        if self.action in ('list', 'retrieve') and voit_finances(self.request):
+            queryset = queryset.annotate(_valeur_vente=Stock.sale_value_expression())
         return queryset
+
+    @action(detail=False, methods=['get'])
+    def valuation(self, request):
+        """
+        `GET /stocks/valuation/` : la valeur du stock FILTRÉ, au prix d'achat et
+        au prix de vente, sur les mêmes filtres que la liste.
+
+        ⚠ Les tuiles « Valeur totale » du back-office sommaient la PAGE affichée :
+        vingt lignes sous un titre qui annonce tout le périmètre.
+        """
+        from apps.settings.services import CurrencyService
+
+        valeurs = Stock.totaux_valorises(self.filter_queryset(self.get_queryset()))
+        return Response({
+            'stock_value': str(valeurs['achat']),
+            'sale_value': str(valeurs['vente']),
+            'currency': CurrencyService.primary_code(self.get_organization()),
+        })
 
     @action(detail=False, methods=['get'], url_path='export')
     def export(self, request):
@@ -489,6 +521,7 @@ class StockViewSet(ExportResponseMixin, WarehouseScopedQuerysetMixin, TenantView
             currency=CurrencyService.primary_code(organization),
             filters_applied=filters_applied,
             group_by_category=group_by_category,
+            avec_valeurs=voit_finances(request),
         )
         return self.render_export(spec, 'niveau_de_stock', fmt)
 
@@ -511,6 +544,23 @@ class StockViewSet(ExportResponseMixin, WarehouseScopedQuerysetMixin, TenantView
         except TransitionRefusee as exc:
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+    def _liste_de_stocks(self, stocks):
+        """
+        La réponse (paginée si demandé) d'une liste de lignes de stock.
+
+        La valeur de vente n'est annotée que pour le propriétaire : un autre
+        membre reçoit ces champs nuls (`apps/core/finances.py`).
+        """
+        if voit_finances(self.request):
+            stocks = stocks.annotate(_valeur_vente=Stock.sale_value_expression())
+        contexte = self.get_serializer_context()
+        page = self.paginate_queryset(stocks)
+        if page is not None:
+            return self.get_paginated_response(
+                StockListSerializer(page, many=True, context=contexte).data
+            )
+        return Response(StockListSerializer(stocks, many=True, context=contexte).data)
+
     @action(detail=False, methods=['get'], url_path='by-product/(?P<product_id>[^/.]+)')
     def by_product(self, request, product_id=None):
         """Retourne le stock d'un produit dans tous les entrepôts."""
@@ -525,14 +575,8 @@ class StockViewSet(ExportResponseMixin, WarehouseScopedQuerysetMixin, TenantView
                 stocks, m, 'warehouse_id', nature=LECTURE,
                 etendue=etendue_de_la_requete(request),
             )
-        
-        page = self.paginate_queryset(stocks)
-        if page is not None:
-            serializer = StockListSerializer(page, many=True)
-            return self.get_paginated_response(serializer.data)
-        
-        serializer = StockListSerializer(stocks, many=True)
-        return Response(serializer.data)
+
+        return self._liste_de_stocks(stocks)
 
     @action(detail=False, methods=['get'], url_path='by-warehouse/(?P<warehouse_id>[^/.]+)')
     def by_warehouse(self, request, warehouse_id=None):
@@ -546,14 +590,8 @@ class StockViewSet(ExportResponseMixin, WarehouseScopedQuerysetMixin, TenantView
             organization=organization,
             warehouse_id=warehouse_id,
         ).select_related('product', 'variant')
-        
-        page = self.paginate_queryset(stocks)
-        if page is not None:
-            serializer = StockListSerializer(page, many=True)
-            return self.get_paginated_response(serializer.data)
-        
-        serializer = StockListSerializer(stocks, many=True)
-        return Response(serializer.data)
+
+        return self._liste_de_stocks(stocks)
 
     @action(detail=False, methods=['get'], url_path='low-stock')
     def low_stock(self, request):
@@ -576,14 +614,8 @@ class StockViewSet(ExportResponseMixin, WarehouseScopedQuerysetMixin, TenantView
                 stocks, m, 'warehouse_id', nature=LECTURE,
                 etendue=etendue_de_la_requete(request),
             )
-        
-        page = self.paginate_queryset(stocks)
-        if page is not None:
-            serializer = StockListSerializer(page, many=True)
-            return self.get_paginated_response(serializer.data)
-        
-        serializer = StockListSerializer(stocks, many=True)
-        return Response(serializer.data)
+
+        return self._liste_de_stocks(stocks)
 
     @action(detail=False, methods=['get'])
     def expiring(self, request):

@@ -212,11 +212,15 @@ class RapportParEntrepotTests(APITestCase):
         self.assertEqual(Decimal(t['sales_total']), Decimal('1050.00'))
         self.assertEqual(Decimal(t['cash_out']), Decimal('300.00'))
 
-        # LA FUITE ELLE-MÊME : 100 unités à 10 dans SON dépôt, jamais les 40 de
-        # WH-B. Sans borne, ce total valait 1 400 - la valeur du stock de tout
-        # l'établissement, sur le rapport dont le métier est de ne montrer que
-        # son périmètre.
-        self.assertEqual(Decimal(t['stock_value']), Decimal('1000.00'))
+        # LA FUITE ELLE-MÊME est fermée deux fois : la valeur du stock (et le
+        # bénéfice) sont réservés au propriétaire depuis le 2026-12-31. Le
+        # gérant ne lit plus aucune valeur, ni par dépôt ni au total.
+        self.assertIsNone(t['stock_value'])
+        self.assertIsNone(t['stock_sale_value'])
+        self.assertIsNone(t['gross_profit'])
+        for ligne in r.data['warehouses']:
+            self.assertIsNone(ligne['stock_value'])
+            self.assertIsNone(ligne['gross_profit'])
 
     def test_le_TOTAL_du_proprietaire_porte_tout(self):
         """Le contrôle en sens inverse : sans lui, on ne saurait pas si la

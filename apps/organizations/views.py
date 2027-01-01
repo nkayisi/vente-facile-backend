@@ -22,6 +22,7 @@ from apps.core.services import (
 from apps.subscriptions.services import SubscriptionService
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from apps.core.adresse import adresse_client
+from apps.core.finances import voit_finances_membre
 from .logo import logo_du_recu
 from .models import Organization, OrganizationMembership, Branch, OrganizationInvitation
 from .serializers import (
@@ -523,8 +524,15 @@ class OrganizationViewSet(viewsets.ModelViewSet):
         # │ condense : vingt entrepôts à 36 caractères dépassent la limite   │
         # │ de 250 caractères d'une clé memcached.                           │
         # └──────────────────────────────────────────────────────────────────┘
+        # Le droit aux finances entre aussi dans la clé. `_cle_de_perimetre`
+        # porte déjà le compte et ses permissions effectives (donc
+        # `finances.view`) : ce drapeau est un SECOND verrou, et le retirer ne
+        # fait tomber aucun test (mesuré). Il reste pour que le jour où
+        # l'empreinte cesserait de porter les permissions, un payload portant
+        # le bénéfice ne soit jamais servi à qui ne le lit pas.
+        voit = voit_finances_membre(membership)
         cache_key = (
-            f"vf:dash:{organization.id}:{period}:"
+            f"vf:dash:{organization.id}:{period}:f{int(voit)}:"
             f"{_cle_de_perimetre(membership, entrepot_voulu, utilisateur_voulu, etendue)}"
         )
         cached_payload = cache.get(cache_key)
@@ -644,23 +652,26 @@ class OrganizationViewSet(viewsets.ModelViewSet):
         # │ désormais du module `apps/reports/benefice.py`, comme les        │
         # │ Rapports, et une dépense ne le touche jamais.                    │
         # └──────────────────────────────────────────────────────────────────┘
-        retours_de_la_periode = benefice.detail_des_retours(
-            benefice.retours_de_la_fenetre(
-                SaleReturn.objects.filter(
-                    organization=organization,
-                    original_sale__in=borner_ventes(Sale.objects.filter(
+        # Le propriétaire seul le lit (`apps/core/finances.py`) : pour un autre
+        # membre, ni les retours ni le coût des articles ne sont même lus.
+        brut = None
+        if voit:
+            retours_de_la_periode = benefice.detail_des_retours(
+                benefice.retours_de_la_fenetre(
+                    SaleReturn.objects.filter(
                         organization=organization,
-                        status__in=benefice.STATUTS_VENDUS,
-                        is_deleted=False,
-                    )).order_by().values('id'),
-                ),
-                current_start, today,
+                        original_sale__in=borner_ventes(Sale.objects.filter(
+                            organization=organization,
+                            status__in=benefice.STATUTS_VENDUS,
+                            is_deleted=False,
+                        )).order_by().values('id'),
+                    ),
+                    current_start, today,
+                )
             )
-        )
-        brut = benefice.brut(
-            benefice.chiffres_des_ventes(current_sales), retours_de_la_periode,
-        )
-        gross_profit = brut['brut']
+            brut = benefice.brut(
+                benefice.chiffres_des_ventes(current_sales), retours_de_la_periode,
+            )
         
         # Clients
         total_customers = Customer.objects.filter(
@@ -792,12 +803,15 @@ class OrganizationViewSet(viewsets.ModelViewSet):
         # coût unitaire vit dans `Stock.unit_cost_expression()` : elle était
         # recopiée ici, et `reports/summary` en appliquait une troisième,
         # différente. Un même stock s'affichait donc à deux valeurs.
-        stock_value = Stock.total_value_for(
+        #
+        # Les deux valeurs, au prix d'achat et au prix de vente, en UN agrégat,
+        # et pour le propriétaire seul.
+        valeurs_stock = Stock.totaux_valorises(
             borner_stocks(Stock.objects.filter(
                 organization=organization,
                 product__is_deleted=False,
             ))
-        )
+        ) if voit else None
 
         payload = {
             'cards': {
@@ -819,8 +833,10 @@ class OrganizationViewSet(viewsets.ModelViewSet):
                 # Le bénéfice BRUT, avant charges : ventes HT nettes des
                 # retours, moins le coût des articles vendus. `margin` est
                 # rapportée au CA HT net, et `null` sans CA.
+                #
+                # ⚠ `null` ENTIER hors propriétaire : la carte disparaît.
                 'gross_profit': {
-                    'value': str(gross_profit),
+                    'value': str(brut['brut']),
                     'margin': (
                         None if brut['marge_brute'] is None
                         else round(float(brut['marge_brute']), 1)
@@ -828,7 +844,7 @@ class OrganizationViewSet(viewsets.ModelViewSet):
                     'revenue_ht': str(brut['ca_net']),
                     'returns_count': brut['nombre_retours'],
                     'lines_without_cost': brut['lignes_sans_cout'],
-                }
+                } if brut is not None else None,
             },
             'charts': {
                 'sales_evolution': evolution_data,
@@ -855,7 +871,9 @@ class OrganizationViewSet(viewsets.ModelViewSet):
             },
             'inventory': {
                 'low_stock_count': low_stock_count,
-                'stock_value': str(stock_value)
+                # Nulles hors propriétaire (`apps/core/finances.py`).
+                'stock_value': str(valeurs_stock['achat']) if valeurs_stock else None,
+                'stock_sale_value': str(valeurs_stock['vente']) if valeurs_stock else None,
             },
             'period': period,
             # La devise de lecture de tout l'écran. Exposée plutôt que devinée :

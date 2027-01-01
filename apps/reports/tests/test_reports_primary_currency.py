@@ -168,7 +168,14 @@ class BeneficeTests(_BaseRapports):
     """
     Le rapport qui a motivé ce lot : « normalement le bénéfice doit être dans
     la devise principale ».
+
+    ⚠ Lu par le PROPRIÉTAIRE : le bénéfice lui est réservé depuis le
+    2026-12-31 (`finances.view`), un gérant reçoit 403.
     """
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_authenticate(user=self.owner)
 
     def test_le_chiffre_d_affaires_du_benefice_est_converti(self):
         self._deux_ventes()

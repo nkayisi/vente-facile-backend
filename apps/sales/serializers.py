@@ -11,6 +11,7 @@ from .models import (
     SaleCurrencyTotal,
 )
 from .sale_validation import max_sale_discount_percent
+from apps.core.finances import ChampsFinanciersMixin
 from apps.core.warehouse_scope import (
     entrepots_actionnables,
     exiger_entrepot_actionnable,
@@ -81,9 +82,13 @@ def returned_quantity_for(item):
     ) or Decimal('0')
 
 
-class SaleItemSerializer(serializers.ModelSerializer):
+class SaleItemSerializer(ChampsFinanciersMixin, serializers.ModelSerializer):
     """Serializer pour les lignes de vente."""
-    
+
+    # Le coût d'une ligne donne son bénéfice : le propriétaire seul le lit
+    # (`apps/core/finances.py`). Aucun écran ne l'affiche.
+    champs_financiers = ('cost_price',)
+
     product_name = serializers.CharField(source='product.name', read_only=True)
     product_sku = serializers.CharField(source='product.sku', read_only=True)
     variant_name = serializers.CharField(source='variant.name', read_only=True)

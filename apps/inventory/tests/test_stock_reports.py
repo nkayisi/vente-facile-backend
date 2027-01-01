@@ -208,6 +208,7 @@ class ValuationTests(_StockReportSetup):
 
         spec = build_stock_levels_report(
             Stock.objects.filter(organization=self.org), self.org, currency='CDF',
+            avec_valeurs=True,
         )
         rows = list(spec.rows)
         self.assertEqual(len(rows), 2)
@@ -219,6 +220,23 @@ class ValuationTests(_StockReportSetup):
         summary = dict(spec.summary)
         self.assertEqual(summary['Valeur au coût'], '5 700')
         self.assertEqual(summary['Valeur de vente'], '8 800')
+
+    def test_SANS_le_drapeau_aucune_valeur_ne_sort(self):
+        """
+        Le coût et les deux valeurs sont au propriétaire seul : le défaut du
+        constructeur ne les publie pas, ni en colonne, ni en synthèse.
+        """
+        self._stock(self.eau, 10, avg_cost=450)
+
+        spec = build_stock_levels_report(
+            Stock.objects.filter(organization=self.org), self.org, currency='CDF',
+        )
+        cles = {c.key for c in spec.columns}
+        self.assertFalse(cles & {'unit_cost', 'stock_value', 'sale_value'})
+        self.assertFalse(set(spec.rows[0]) & {'unit_cost', 'stock_value', 'sale_value'})
+        libelles = {libelle for libelle, _ in spec.summary}
+        self.assertNotIn('Valeur au coût', libelles)
+        self.assertNotIn('Valeur de vente', libelles)
 
     def test_statut_distingue_rupture_et_stock_bas(self):
         self._stock(self.eau, 0)

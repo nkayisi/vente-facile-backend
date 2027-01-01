@@ -5,6 +5,7 @@ from rest_framework import serializers
 from decimal import Decimal
 from django.utils import timezone
 from django.db.models import F
+from apps.core.finances import ChampsFinanciersMixin
 from apps.products.models import Category
 from .models import (
     Warehouse, StockLocation, Stock, StockBatch, StockMovement,
@@ -18,46 +19,67 @@ from .models import (
 # WAREHOUSE SERIALIZERS
 # =============================================================================
 
-class WarehouseListSerializer(serializers.ModelSerializer):
+#: Les deux valeurs d'un entrepôt : le propriétaire seul les lit.
+CHAMPS_FINANCIERS_ENTREPOT = ('stock_value', 'stock_sale_value')
+
+
+class WarehouseListSerializer(ChampsFinanciersMixin, serializers.ModelSerializer):
     """Serializer léger pour les listes d'entrepôts."""
-    
+
+    champs_financiers = CHAMPS_FINANCIERS_ENTREPOT
+
     branch_name = serializers.CharField(source='branch.name', read_only=True)
     manager_name = serializers.CharField(source='manager.full_name', read_only=True)
     stock_value = serializers.SerializerMethodField()
+    stock_sale_value = serializers.SerializerMethodField()
     
     class Meta:
         model = Warehouse
         fields = [
             'id', 'name', 'code', 'branch', 'branch_name',
             'address', 'manager', 'manager_name', 'is_default', 'is_active',
-            'stock_value'
+            'stock_value', 'stock_sale_value',
         ]
         read_only_fields = ['id']
 
     def get_stock_value(self, obj):
-        return valeur_du_stock(obj)
+        return valeurs_du_stock(obj)['achat'] if self.voit_finances() else None
+
+    def get_stock_sale_value(self, obj):
+        return valeurs_du_stock(obj)['vente'] if self.voit_finances() else None
 
 
-def valeur_du_stock(entrepot):
+def valeurs_du_stock(entrepot):
     """
-    La valeur du stock d'un entrepôt : l'annotation de la vue quand elle est là
-    (une requête pour toute la liste), sinon le même calcul en base.
+    Les deux valeurs du stock d'un entrepôt, au prix d'achat et au prix de
+    vente : les annotations de la vue quand elles sont là (une requête pour
+    toute la liste), sinon le même calcul en base, mémoïsé sur l'entrepôt.
     """
     from .models import Stock
 
-    valeur = getattr(entrepot, '_valeur_stock', None)
-    if valeur is None:
-        valeur = Stock.total_value_for(Stock.objects.filter(warehouse=entrepot))
-    return str(valeur)
+    deja = getattr(entrepot, '_valeurs_du_stock', None)
+    if deja is not None:
+        return deja
+    achat = getattr(entrepot, '_valeur_stock', None)
+    vente = getattr(entrepot, '_valeur_vente', None)
+    if achat is None or vente is None:
+        totaux = Stock.totaux_valorises(Stock.objects.filter(warehouse=entrepot))
+        achat, vente = totaux['achat'], totaux['vente']
+    valeurs = {'achat': str(achat), 'vente': str(vente)}
+    entrepot._valeurs_du_stock = valeurs
+    return valeurs
 
 
-class WarehouseDetailSerializer(serializers.ModelSerializer):
+class WarehouseDetailSerializer(ChampsFinanciersMixin, serializers.ModelSerializer):
     """Serializer complet pour le détail d'un entrepôt."""
-    
+
+    champs_financiers = CHAMPS_FINANCIERS_ENTREPOT
+
     branch_name = serializers.CharField(source='branch.name', read_only=True)
     manager_name = serializers.CharField(source='manager.full_name', read_only=True)
     locations = serializers.SerializerMethodField()
     stock_value = serializers.SerializerMethodField()
+    stock_sale_value = serializers.SerializerMethodField()
     
     class Meta:
         model = Warehouse
@@ -68,12 +90,12 @@ class WarehouseDetailSerializer(serializers.ModelSerializer):
             # L'en-tête de ticket vit désormais ici : c'est le dépôt qui
             # désigne l'établissement physique dont le papier porte l'adresse.
             'receipt_header', 'receipt_footer',
-            'stock_value', 'locations', 'created_at', 'updated_at'
+            'stock_value', 'stock_sale_value', 'locations', 'created_at', 'updated_at'
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']
 
-    def get_stock_value(self, obj):
-        return valeur_du_stock(obj)
+    get_stock_value = WarehouseListSerializer.get_stock_value
+    get_stock_sale_value = WarehouseListSerializer.get_stock_sale_value
 
     def get_locations(self, obj):
         return StockLocationSerializer(
@@ -213,9 +235,30 @@ def _difference_display(product, *, expected_base, expected_loose,
 # STOCK SERIALIZERS
 # =============================================================================
 
-class StockListSerializer(serializers.ModelSerializer):
+#: Le coût moyen et les deux valeurs d'une ligne de stock : le propriétaire
+#: seul les lit (le coût moyen donne la valeur d'un coup d'oeil).
+CHAMPS_FINANCIERS_STOCK = ('avg_cost', 'stock_value', 'sale_value')
+
+
+def valeur_de_vente_de_la_ligne(stock):
+    """
+    La valeur d'une ligne au prix de vente : l'annotation `_valeur_vente` que
+    posent les vues (`Stock.sale_value_expression()`), sinon le même calcul en
+    base pour cette seule ligne. La règle n'a qu'une écriture, en SQL.
+    """
+    from .models import Stock
+
+    valeur = getattr(stock, '_valeur_vente', None)
+    if valeur is None:
+        valeur = Stock.totaux_valorises(Stock.objects.filter(pk=stock.pk))['vente']
+    return str(valeur)
+
+
+class StockListSerializer(ChampsFinanciersMixin, serializers.ModelSerializer):
     """Serializer léger pour les listes de stock."""
-    
+
+    champs_financiers = CHAMPS_FINANCIERS_STOCK
+
     product_name = serializers.CharField(source='product.name', read_only=True)
     product_sku = serializers.CharField(source='product.sku', read_only=True)
     variant_name = serializers.CharField(source='variant.name', read_only=True)
@@ -225,6 +268,7 @@ class StockListSerializer(serializers.ModelSerializer):
     )
     avg_cost = serializers.SerializerMethodField()
     stock_value = serializers.SerializerMethodField()
+    sale_value = serializers.SerializerMethodField()
     unit_symbol = serializers.CharField(source='product.unit.symbol', read_only=True)
     product_image = serializers.ImageField(source='product.image', read_only=True)
     stock_display = serializers.SerializerMethodField()
@@ -251,7 +295,7 @@ class StockListSerializer(serializers.ModelSerializer):
             'available_display', 'available_packages', 'available_loose',
             'reserved_display', 'packaging_factor',
             'unit_symbol', 'package_unit_symbol',
-            'avg_cost', 'stock_value',
+            'avg_cost', 'stock_value', 'sale_value',
             'last_movement_at'
         ]
         read_only_fields = ['id', 'last_movement_at']
@@ -262,10 +306,15 @@ class StockListSerializer(serializers.ModelSerializer):
         return obj.effective_cost
 
     def get_avg_cost(self, obj):
-        return str(self._get_effective_cost(obj))
+        return str(self._get_effective_cost(obj)) if self.voit_finances() else None
 
     def get_stock_value(self, obj):
+        if not self.voit_finances():
+            return None
         return str(obj.quantity * self._get_effective_cost(obj))
+
+    def get_sale_value(self, obj):
+        return valeur_de_vente_de_la_ligne(obj) if self.voit_finances() else None
 
     def get_stock_display(self, obj):
         """Quantité prête à afficher : « 1 paquet + 10 bouteilles »."""
@@ -336,9 +385,11 @@ class StockListSerializer(serializers.ModelSerializer):
         return str(split[1]) if split else None
 
 
-class StockDetailSerializer(serializers.ModelSerializer):
+class StockDetailSerializer(ChampsFinanciersMixin, serializers.ModelSerializer):
     """Serializer complet pour le détail du stock."""
-    
+
+    champs_financiers = CHAMPS_FINANCIERS_STOCK
+
     product_name = serializers.CharField(source='product.name', read_only=True)
     product_sku = serializers.CharField(source='product.sku', read_only=True)
     variant_name = serializers.CharField(source='variant.name', read_only=True)
@@ -349,6 +400,7 @@ class StockDetailSerializer(serializers.ModelSerializer):
     )
     avg_cost = serializers.SerializerMethodField()
     stock_value = serializers.SerializerMethodField()
+    sale_value = serializers.SerializerMethodField()
     recent_movements = serializers.SerializerMethodField()
     batches = serializers.SerializerMethodField()
     unit_symbol = serializers.CharField(source='product.unit.symbol', read_only=True)
@@ -378,22 +430,16 @@ class StockDetailSerializer(serializers.ModelSerializer):
             'available_display', 'available_packages', 'available_loose',
             'reserved_display', 'packaging_factor',
             'unit_symbol', 'package_unit_symbol',
-            'avg_cost', 'stock_value', 'last_counted_at', 'last_movement_at',
+            'avg_cost', 'stock_value', 'sale_value', 'last_counted_at', 'last_movement_at',
             'recent_movements', 'batches',
             'created_at', 'updated_at'
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']
 
-    def _get_effective_cost(self, obj):
-        # Règle portée par le modèle, pour que l'écran, l'API et les exports
-        # valorisent le stock avec exactement le même coût.
-        return obj.effective_cost
-
-    def get_avg_cost(self, obj):
-        return str(self._get_effective_cost(obj))
-
-    def get_stock_value(self, obj):
-        return str(obj.quantity * self._get_effective_cost(obj))
+    _get_effective_cost = StockListSerializer._get_effective_cost
+    get_avg_cost = StockListSerializer.get_avg_cost
+    get_stock_value = StockListSerializer.get_stock_value
+    get_sale_value = StockListSerializer.get_sale_value
 
     # Partage scellé/vrac - même logique que la liste, déléguée au service.
     get_stock_display = StockListSerializer.get_stock_display

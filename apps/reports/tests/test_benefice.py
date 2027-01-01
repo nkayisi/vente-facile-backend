@@ -12,8 +12,10 @@ Le bénéfice : AUCUNE dépense ne le touche, jamais.
 │ bénéfice ne bouge pas d'un sou - alors que la CAISSE, elle, baisse.          │
 └──────────────────────────────────────────────────────────────────────────────┘
 
-⚠ LE DEMANDEUR EST LE GÉRANT, un rôle BORNÉ : le propriétaire sort en amont de
-la moitié du code de périmètre, et c'est là que les défauts se cachaient.
+⚠ LE DEMANDEUR EST LE PROPRIÉTAIRE, et ce n'est pas une facilité : depuis le
+2026-12-31 le bénéfice lui est RÉSERVÉ (`finances.view`), un gérant reçoit 403.
+Le gérant reste l'AUTEUR des ventes et des dépenses, et la lecture bornée de la
+caisse (`UnLecteurBorneNeCompteQueSaCaisseTests`) se lit toujours en gérant.
 
 Chaque montant attendu est calculé à la main dans le test qui l'affirme : une
 attente recopiée d'une sortie du code validerait le code, pas la règle.
@@ -71,7 +73,7 @@ class _Base(APITestCase):
             cost_price=D('20'), selling_price=D('100'), track_inventory=False,
         )
         self._rang = 0
-        self.client.force_authenticate(user=self.gerant)
+        self.client.force_authenticate(user=self.d['owner'])
 
     # --- Fabriques ----------------------------------------------------------
 
@@ -516,7 +518,7 @@ class UnLecteurBorneNeCompteQueSaCaisseTests(_Base):
         self._payer(self.loyer, '40', wh=None)                      # établissement
 
     def test_son_rapport_par_entrepot_n_a_pas_d_ecart_de_caisse(self):
-        r = self._get('by-warehouse')
+        r = self._get('by-warehouse', qui=self.gerant)
         self.assertEqual([l['warehouse_name'] for l in r['warehouses']], ['Dépôt Bravo'])
         ligne = r['warehouses'][0]
         self.assertEqual(self._dec(ligne['cash_out']), D('30.00'))

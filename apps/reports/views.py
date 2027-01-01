@@ -25,6 +25,7 @@ from apps.core.clock import heure_locale
 from apps.core.mixins import TenantQuerysetMixin
 from apps.core.api_mixins import ActionPaginationMixin, ExportResponseMixin
 from apps.core.api_permissions import IsTenantMember, HasActiveSubscription, HasPermission
+from apps.core.finances import PERMISSION_FINANCES, voit_finances
 from apps.core.warehouse_scope import (
     LECTURE,
     borner_visibilite,
@@ -166,9 +167,11 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         'daily_cash_report': 'reports.view',
         'customers': 'reports.view',
         'receivables': 'reports.view',
-        'profit_margins': 'reports.view',
-        'product_profits': 'reports.view',
-        'sales_by_packaging': 'reports.view',
+        # Le bénéfice : le propriétaire seul (`apps/core/finances.py`). Ces trois
+        # routes ne portent que cela, elles se FERMENT plutôt que de se vider.
+        'profit_margins': PERMISSION_FINANCES,
+        'product_profits': PERMISSION_FINANCES,
+        'sales_by_packaging': PERMISSION_FINANCES,
         'user_activity': 'reports.view',
         'by_warehouse': 'reports.view',
         # Ma propre journée : le caissier n'a pas `reports.view`, et c'est
@@ -949,6 +952,10 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             depots = depots.filter(id__in=wh_ids)
         depots = list(depots.order_by('name').values('id', 'name', 'code'))
 
+        # Le bénéfice et la valeur du stock : le propriétaire seul. Un autre
+        # membre les reçoit nuls, et leurs agrégats ne sont pas exécutés.
+        voit = voit_finances(request)
+
         # --- Ventes, par entrepôt ---------------------------------------------
         # « Ventes » reste le FACTURÉ TTC : c'est ce que le marchand compare à
         # son tiroir. Le bénéfice, lui, part du CA HORS TAXE (module `benefice`).
@@ -968,10 +975,10 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 cout=Coalesce(Sum(benefice.cout_de_ligne_expr()), Decimal('0'),
                               output_field=DecimalField(max_digits=24, decimal_places=6)),
             )
-        }
+        } if voit else {}
         retours = benefice.detail_des_retours(
             self._retours_du_benefice(request, org, start_date, end_date)
-        )
+        ) if voit else None
 
         # --- Caisse, par entrepôt DÉRIVÉ --------------------------------------
         mouvements = self._scope_cash_movements(
@@ -1011,11 +1018,22 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             # `__in=[]` le rend sans qu'on ait à écrire la branche.
             stocks_vus = stocks_vus.filter(warehouse_id__in=wh_ids)
         par_stock = {
-            r['warehouse_id']: r['v'] or Decimal('0')
+            r['warehouse_id']: (r['v'] or Decimal('0'), r['vente'] or Decimal('0'))
             for r in stocks_vus
+            .order_by()
             .values('warehouse_id')
-            .annotate(v=Sum(Stock.total_value_expression()))
-        }
+            .annotate(
+                v=Sum(Stock.total_value_expression()),
+                vente=Sum(Stock.sale_value_expression()),
+            )
+        } if voit else {}
+
+        def valeurs_de(wid):
+            # (achat, vente) d'un dépôt, ou (None, None) hors propriétaire.
+            if not voit:
+                return None, None
+            achat, vente = par_stock.get(wid, (Decimal('0'), Decimal('0')))
+            return benefice.sou(achat), benefice.sou(vente)
 
         sou = benefice.sou
 
@@ -1029,7 +1047,10 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             c = par_caisse.get(wid, {})
             entrees = c.get('in', Decimal('0'))
             sorties = c.get('out', Decimal('0'))
-            gross = brut_de(v.get('ca_ht'), par_cout.get(wid), retours.par_entrepot.get(wid, {}))
+            gross = brut_de(
+                v.get('ca_ht'), par_cout.get(wid), retours.par_entrepot.get(wid, {}),
+            ) if voit else None
+            valeur_achat, valeur_vente = valeurs_de(wid)
             lignes.append({
                 'warehouse_id': str(wid),
                 'warehouse_name': d['name'],
@@ -1050,7 +1071,8 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 'cash_in': sou(entrees),
                 'cash_out': sou(sorties),
                 'cash_net': sou(entrees - sorties),
-                'stock_value': sou(par_stock.get(wid)),
+                'stock_value': valeur_achat,
+                'stock_sale_value': valeur_vente,
                 'net_profit': gross,
                 'result': gross,
             })
@@ -1059,9 +1081,11 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         # anciennes sans entrepôt, charges d'établissement (loyer, salaires),
         # apports sans tiroir. La somme des lignes est donc inférieure au total,
         # et c'est cet écart qui dit qu'il existe des opérations d'établissement.
-        chiffres = benefice.chiffres_des_ventes(ventes)
         total_ventes = ventes.aggregate(n=Count('id'), total=primary_sum('total'))
-        gross_total = benefice.brut(chiffres, retours)['brut']
+        gross_total = (
+            benefice.brut(benefice.chiffres_des_ventes(ventes), retours)['brut']
+            if voit else None
+        )
         total_caisse = {
             r['direction']: r['total'] or Decimal('0')
             for r in mouvements.values('direction').annotate(total=primary_sum('amount'))
@@ -1081,7 +1105,12 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             'cash_in': sou(t_in),
             'cash_out': sou(t_out),
             'cash_net': sou(t_in - t_out),
-            'stock_value': sou(sum(par_stock.values(), Decimal('0'))),
+            'stock_value': (
+                sou(sum((a for a, _ in par_stock.values()), Decimal('0'))) if voit else None
+            ),
+            'stock_sale_value': (
+                sou(sum((v for _, v in par_stock.values()), Decimal('0'))) if voit else None
+            ),
             'net_profit': gross_total,
             'result': gross_total,
             'net_profit_unavailable_reason': None,
@@ -1771,7 +1800,11 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
         # catalogue ». Elle valorisait ici au seul ``cost_price`` : le même
         # stock ressortait à une valeur au tableau de bord et à une autre dans
         # ce rapport.
-        total_value = Stock.total_value_for(stocks)
+        # Les deux valeurs (achat, vente) : le propriétaire seul. Un autre
+        # membre les reçoit nulles, et l'agrégat n'est même pas exécuté.
+        valeurs = (
+            Stock.totaux_valorises(stocks) if voit_finances(request) else None
+        )
 
         decomptes = stocks.aggregate(
             out_of_stock=Count('id', filter=Q(quantity__lte=0)),
@@ -1805,7 +1838,8 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
 
         return {
             'total_products': total_products,
-            'total_stock_value': total_value,
+            'total_stock_value': valeurs['achat'] if valeurs else None,
+            'total_stock_sale_value': valeurs['vente'] if valeurs else None,
             'low_stock_count': low_stock,
             'out_of_stock_count': out_of_stock,
             'expiring_soon_count': compteurs['bientot'],
@@ -2441,13 +2475,20 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
             'product', 'product__category',
             'product__unit', 'product__packaging_unit',
         )
-        
+        # Le coût et les deux valeurs : le propriétaire seul. Ils passent par
+        # la règle unique du modèle (`effective_cost`, `sale_value_expression`) :
+        # ce rapport valorisait au seul `product.cost_price`, une troisième
+        # règle, et la même ligne n'avait pas la même valeur qu'à l'écran Stock.
+        voit = voit_finances(request)
+        if voit:
+            stocks = stocks.annotate(_valeur_vente=Stock.sale_value_expression())
+
         result = []
         for stock in stocks:
             qty = Decimal(str(stock.quantity))
             reserved = Decimal(str(stock.reserved_quantity))
             available = qty - reserved
-            cost = stock.product.cost_price or Decimal('0')
+            cost = stock.effective_cost if voit else None
             min_level = stock.product.min_stock_level
             
             # Déterminer le statut
@@ -2496,7 +2537,8 @@ class StatisticsViewSet(ExportResponseMixin, ActionPaginationMixin,
                 'packaging_factor': factor,
                 'min_stock_level': min_level,
                 'cost_price': cost,
-                'stock_value': qty * cost,
+                'stock_value': qty * cost if voit else None,
+                'sale_value': (stock._valeur_vente or Decimal('0')) if voit else None,
                 'status': state,
             })
         
